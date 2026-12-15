@@ -1,0 +1,36 @@
+BandBuddy Stage — Windows x64
+
+The renderer and instrument assets are from BandBuddy. See BandBuddy.txt.
+Source and releases: https://github.com/dourgey/bandbuddy-stage
+Instrument names and marks identify the modeled instruments. BandBuddy Stage
+is independent and is not sponsored or endorsed by the manufacturers.
+This directory contains independent utilities in _internal/bin. They run as separate
+processes. Libraries are loaded dynamically and can be replaced in _internal.
+
+Qt and Qt for Python 6.8.3 (PySide6, Shiboken), LGPL version 3.
+https://download.qt.io/archive/qt/6.8/6.8.3/
+https://download.qt.io/archive/qt/6.8/6.8.3/submodules/
+https://download.qt.io/official_releases/QtForPython/pyside6/PySide6-6.8.3-src/
+The Qt Multimedia plugin includes FFmpeg 7.1 shared libraries.
+https://ffmpeg.org/releases/ffmpeg-7.1.tar.xz
+https://doc.qt.io/qt-6/qtmultimedia-attribution-ffmpeg.html
+Qt notices and third party code: https://doc.qt.io/qt-6/licenses-used-in-qt.html
+
+Node.js 24.19.0 — node-LICENSE.txt
+https://nodejs.org/dist/v24.19.0/
+alphaTab 1.9.0 — MPL 2.0, JS and license in _internal/guitar/vendor
+https://github.com/CoderLine/alphaTab/tree/v1.9.0/packages/alphatab
+https://github.com/CoderLine/alphaTab
+FFmpeg essentials 9.0.2, GPL version 3, unmodified Gyan build
+https://www.gyan.dev/ffmpeg/builds/   https://ffmpeg.org/releases/
+https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz
+https://github.com/GyanD/codexffmpeg/releases/tag/9.0.2
+See ffmpeg-build.txt for the build configuration and enabled codecs.
+This build uses libx264 for software encoding and can use the installed GPU driver.
+stage_nvenc.dll is the BandBuddy OpenGL/CUDA video bridge. It uses the installed
+NVIDIA driver and the nvEncodeAPI.h interface from FFmpeg nv-codec-headers
+n12.1.14.0. See nvEncodeAPI-LICENSE.txt for the header's copyright notice.
+Sample instruments are CC0. Credits and license texts are in _internal/bank.
+libsndfile 1.2.2 is dynamically loaded by SoundFile, see libsndfile.txt.
+https://github.com/libsndfile/libsndfile/releases/tag/1.2.2
+Other library notices are included next to this file.
