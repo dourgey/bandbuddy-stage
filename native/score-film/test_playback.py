@@ -13,7 +13,7 @@ from PySide6.QtMultimedia import QAudioSink
 from PySide6.QtWidgets import QApplication
 
 import studio
-from concert import BANK
+from concert import BANK, LIGHTS
 
 
 class MutedSink(QAudioSink):
@@ -119,7 +119,7 @@ class PlaybackTests(unittest.TestCase):
         for key, value in (
             ("track", 1),
             ("view", "follow"),
-            ("style", "blue"),
+            *(("style", style) for style in LIGHTS),
             ("period", 1),
             ("markers", "off"),
             ("markers", "scale"),

@@ -1,10 +1,12 @@
 """Hardware-adaptive offline export. The score clock drives every attempt, including retries."""
 
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
+from copy import copy, deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import math
 import os
+import re
 import subprocess
 import time
 import uuid
@@ -13,6 +15,46 @@ from concert import BANK, HIDE, executable, resolution, timecode
 from gpu_frames import FrameStream, FrameError
 from nvenc_bridge import DirectEncoder, DirectError, available
 from optics import Engine
+
+
+# Some Windows readers hold a handle without FILE_SHARE_DELETE after the muxer exits.
+_SAVE_DELAYS = (0.1, 0.2, 0.4) + (0.5,) * 18
+
+
+class VideoSaveError(RuntimeError):
+    """The encode completed, but Windows refused to publish the requested filename."""
+
+
+def _publish(temp_out, out, progress):
+    # An existing destination opened without delete sharing may report ACCESS_DENIED
+    # rather than SHARING_VIOLATION. Never remove a pre-existing destination first.
+    for attempt in range(len(_SAVE_DELAYS) + 1):
+        if attempt:
+            progress(0.999, f"等待文件解除占用    {out.name}")
+            time.sleep(_SAVE_DELAYS[attempt - 1])
+        progress(0.999, "正在保存视频")
+        try:
+            os.replace(temp_out, out)
+            return
+        except OSError as exc:
+            locked = getattr(exc, "winerror", None) in (5, 32, 33)
+            if locked and attempt < len(_SAVE_DELAYS) and not out.is_dir():
+                continue
+            # Keep the finished movie even when an open player pins the old destination.
+            # On Windows rename never overwrites an existing file.
+            saved = temp_out
+            if locked and os.name == "nt":
+                alternate = out.with_name(f"{out.stem}-恢复-{uuid.uuid4().hex[:8]}.mp4")
+                with suppress(OSError):
+                    temp_out.rename(alternate)
+                    saved = alternate
+            if not saved.exists():
+                raise
+            reason = "文件被占用或无权改名" if locked else str(exc)
+            hint = "。解除占用后可将 .part 改为 .mp4" if saved == temp_out else ""
+            raise VideoSaveError(
+                f"{out.name} 未能保存到指定位置，{reason}。完整视频已保留在 {saved}{hint}"
+            ) from exc
 
 
 def audio(concert, path, progress):
@@ -34,7 +76,10 @@ def export(concert, out, progress, audio_cache=None):
     if out.suffix.lower() != ".mp4":
         raise ValueError("导出文件需要使用 .mp4 后缀")
     out.parent.mkdir(parents=True, exist_ok=True)
-    temp_out = out.with_name(".stage-" + uuid.uuid4().hex + ".mp4")
+    # Keep the working file on the same volume for atomic publication, but out of
+    # Windows Explorer's MP4 thumbnail/metadata pipeline until fast-start is done.
+    temp_out = out.with_name(".stage-" + uuid.uuid4().hex + ".part")
+    complete = False
     try:
         with TemporaryDirectory(prefix="BandBuddyStage-") as td:
             wav = None
@@ -45,11 +90,47 @@ def export(concert, out, progress, audio_cache=None):
                     wav = Path(td) / "mix.wav"
                     audio(concert, wav, lambda f, label: progress(0.17 * f, label))
             encode(concert, temp_out, wav, progress, Path(td) / "ffmpeg.log")
-        # A cancellation during the MP4 fast-start pass must preserve the destination.
-        progress(0.999, "正在保存视频")
-        os.replace(temp_out, out)
-    finally:
-        temp_out.unlink(missing_ok=True)
+            complete = True
+        _publish(temp_out, out, progress)
+    except BaseException as exc:
+        # Cancellation discards an unpublished result. Never let a second sharing
+        # violation in cleanup hide the original error or delete a finished movie.
+        if not complete or isinstance(exc, InterruptedError):
+            with suppress(OSError):
+                temp_out.unlink(missing_ok=True)
+        raise
+
+
+def track_jobs(concert, folder):
+    """Render full frames for each included instrument, sharing the indexed score."""
+    jobs = []
+    for i in concert.visible:
+        scene = copy(concert)
+        scene.cfg = dict(
+            deepcopy(concert.cfg), mode="single", track=i, reader=i, solo_track=i, cuts={}, cut_modes={}
+        )
+        scene.direct_shots()
+        model = scene.cfg["models"][i]
+        label = ""
+        if concert.cfg["mode"] == "split":
+            # Score names can contain path separators, control characters or Windows wildcards.
+            name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "-", scene.parts[i].data["name"])[:60].strip(" .-")
+            if name:
+                label = name + "-"
+        jobs.append((scene, folder / f"{i + 1:02}-{label}{model}.mp4"))
+    return jobs
+
+
+def split_jobs(concert, out):
+    """Keep the requested ensemble master first. Never reuse an earlier batch's track folder."""
+    if concert.cfg["mode"] != "split" or out.suffix.lower() != ".mp4":
+        raise ValueError("同时导出单轨视频需要选择分区合奏和 MP4 格式。")
+    folder = out.with_name(f"{out.stem}-分轨")
+    number = 1
+    while folder.exists():
+        number += 1
+        folder = out.with_name(f"{out.stem}-分轨-{number}")
+    return [(concert, out), *track_jobs(concert, folder)]
 
 
 def export_jobs(jobs, progress, cached=None):
@@ -57,20 +138,40 @@ def export_jobs(jobs, progress, cached=None):
     with TemporaryDirectory(prefix="StageBatch-") as td:
         first = jobs[0][0]
         batch = len(jobs) > 1
+        combined = batch and first.cfg["mode"] == "split"
         share = batch and first.cfg["mix"] == "band"
         start = 0.0
         if share and not (cached and Path(cached).is_file()):
             cached = Path(td) / "band.wav"
             start = 0.17 / len(jobs)
             audio(first, cached, lambda f, label: progress(start * f, label))
+        unsaved = []
         for i, (scene, out) in enumerate(jobs):
-            prefix = f"轨道 {i + 1}/{len(jobs)}   " if batch else ""
-            export(
-                scene,
-                out,
-                lambda f, label: progress(start + (1 - start) * (i + f) / len(jobs), prefix + label),
-                cached if share or not batch else None,
-            )
+            prefix = ""
+            if batch:
+                name = "合奏" if combined and i == 0 else f"单轨 {scene.cfg['track'] + 1:02}"
+                prefix = f"{i + 1}/{len(jobs)}   {name}   "
+                progress(start + (1 - start) * i / len(jobs), prefix + "正在准备视频")
+                if combined and i == 1:
+                    # Another export may have claimed the folder while the master was encoding.
+                    out.parent.mkdir(parents=True, exist_ok=False)
+            try:
+                export(
+                    scene,
+                    out,
+                    lambda f, label: progress(start + (1 - start) * (i + f) / len(jobs), prefix + label),
+                    cached if share or not batch else None,
+                )
+            except VideoSaveError as exc:
+                if not batch:
+                    raise
+                unsaved.append(str(exc))
+        if unsaved:
+            if len(unsaved) > 1:
+                unsaved.append(
+                    f"已渲染 {len(jobs)} 条视频，{len(unsaved)} 条需要改名。展开详细信息可查看路径。"
+                )
+            raise VideoSaveError("\n".join(unsaved))
     return jobs[0][1]
 
 
@@ -154,7 +255,7 @@ def _command(ffmpeg, size, fps, codec, wav, target, legacy_fine):
         ]
     if wav:
         cmd += ["-i", str(wav), "-c:a", "aac", "-b:a", "256k", "-ar", "48000"]
-    return cmd + video + ["-movflags", "+faststart", str(target)]
+    return cmd + video + ["-movflags", "+faststart", "-f", "mp4", str(target)]
 
 
 class CodecError(RuntimeError):

@@ -154,20 +154,26 @@ class Fingerings:
         self.sections = []
         for bar in part.bars:
             start = bar["start"]
-            notes = [n for n in part.onsets(start, bar["end"]) if not n.get("dead") and "fret" in n]
+            notes = [
+                n
+                for n in part.onsets(start, bar["end"])
+                if not n.get("dead") and ("fret" in n or part.kind == "synth")
+            ]
             if not notes:
                 # The importer merges tied notes. A sustained chord can still
                 # occupy this position even if the bar contains no new attacks.
                 notes = [
                     n
                     for n in part.around(start)
-                    if n["start"] < start < n["end"] - 1e-5 and not n.get("dead") and "fret" in n
+                    if n["start"] < start < n["end"] - 1e-5
+                    and not n.get("dead")
+                    and ("fret" in n or part.kind == "synth")
                 ]
             self.sections.append(notes)
         self.keys = infer_keys(part.bars, self.sections)
         # Only fretted notes contribute to position. Open-string pedal tones
         # must not increase the influence of a neighbouring run.
-        self.stops = [sum(n["fret"] > 0 for n in notes) for notes in self.sections]
+        self.stops = [sum(n.get("fret", 0) > 0 for n in notes) for notes in self.sections]
         self.cache = {}
 
     def shape(self, index, limit):

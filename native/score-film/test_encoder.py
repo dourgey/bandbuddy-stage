@@ -17,7 +17,9 @@ from nvenc_bridge import DirectError, DirectEncoder, available
 
 class ExportTest(TestCase):
     def setUp(self):
-        self.scene = SimpleNamespace(cfg=dict(shape="wide", height=1080, quality="max", fps=30, mix="band"))
+        self.scene = SimpleNamespace(
+            cfg=dict(shape="wide", height=1080, quality="max", fps=30, mix="band", mode="single", track=0)
+        )
         self.engine = MagicMock(gpu="NVIDIA GeForce")
         self.enterContext(patch.object(encoder, "Engine", return_value=self.engine))
         self.enterContext(patch.object(encoder, "executable", return_value="ffmpeg"))

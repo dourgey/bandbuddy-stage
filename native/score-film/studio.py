@@ -11,6 +11,7 @@ from PySide6.QtGui import QIcon, QShortcut, QKeySequence, QDesktopServices
 from PySide6.QtMultimedia import QAudioSink, QAudioFormat, QMediaDevices
 from PySide6.QtWidgets import (
     QApplication,
+    QButtonGroup,
     QMainWindow,
     QWidget,
     QHBoxLayout,
@@ -29,9 +30,12 @@ from concert import (
     BASE,
     FROZEN,
     VIEWS,
+    KEY_VIEWS,
+    MODES,
     MODELS,
     MIX,
     MARKERS,
+    NOTATION,
     LIGHTS,
     Concert,
     load_project,
@@ -41,9 +45,10 @@ from concert import (
     timecode,
     resolution,
 )
-from encoder import audio, export_jobs
+from encoder import audio, export_jobs, split_jobs, track_jobs
 from finishes import FINISHES, swatch_colors
-from widgets import FinishButton
+from stage_fonts import register_font
+from widgets import FinishButton, add_light_swatches
 from optics import Engine
 from widgets import SKIN, CutDialog, Timeline, Monitor, group, panel, label, button, combo, slide, spin, row
 
@@ -68,7 +73,9 @@ class Background(QThread):
             self.result = self.work(self.progress)
         except InterruptedError:
             self.error = ""
-        except Exception:
+        except BaseException:
+            # Native bindings can raise outside Exception (e.g. PyO3 panics).
+            # Qt still emits finished, so record the failure before leaving run.
             self.error = traceback.format_exc()
 
 
@@ -82,7 +89,7 @@ class Studio(QMainWindow):
         self.resize(min(1376, available.width() - 32), min(870, available.height() - 56))
         self.setMinimumSize(946, 604)
         self.setAcceptDrops(True)
-        self.setStyleSheet(SKIN)
+        self.setStyleSheet(SKIN.replace("@family@", register_font()))
         self.d = self.job = self.engine = self.sink = self.file = None
         self.latest = self.audio_key = None
         self.folder = Path(QStandardPaths.writableLocation(QStandardPaths.MoviesLocation))
@@ -124,11 +131,13 @@ class Studio(QMainWindow):
         page = group(QVBoxLayout, self.editor, spacing=14)
         icon = label("")
         icon.setPixmap(self.windowIcon().pixmap(32, 32))
+        brand = label("BandBuddy", "brand")
+        brand.setToolTip("本软件使用小米 MiSans 字体")
         self.export_btn = button("导出视频", self.render, "cta", "Ctrl+E")
         page.addLayout(
             row(
                 icon,
-                label("BandBuddy", "brand"),
+                brand,
                 label(" STAGE", "badge"),
                 None,
                 button("内置示例", lambda: self.load(None), "flat"),
@@ -147,16 +156,20 @@ class Studio(QMainWindow):
         self.sub.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.shot = label("", "tag")
         self.shot.setTextFormat(Qt.PlainText)
+        self.shot.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         left.addLayout(row(self.title, self.sub))
         self.screen = Monitor()
+        self.screen.picked.connect(self.pick)
         left.addWidget(self.screen, 1)
         self.stamp = label("", "stamp")
-        left.addLayout(row(self.shot, None, self.stamp))
+        self.stamp.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
+        left.addLayout(row(self.shot, self.stamp))
         transport = panel("row")
         rack = group(QVBoxLayout, transport, 10, 4)
         self.timeline = Timeline()
         self.timeline.seek.connect(self.seek)
         self.timeline.edit.connect(self.cut)
+        self.timeline.focus_track.connect(self.focus_track)
         rack.addWidget(self.timeline)
         self.play_button = button("播放", self.play, "cta", "空格键")
         self.prev = button("上一节", lambda: self.jump(-1), "flat", "←")
@@ -188,9 +201,26 @@ class Studio(QMainWindow):
             w.currentIndexChanged.connect(lambda: self.change(key))
             return w
 
-        side.addLayout(row("镜头主角", box("track", {})))
-        side.addLayout(row("运镜方式", box("view", VIEWS)))
-        side.addLayout(row("舞台灯光", box("style", LIGHTS)))
+        modes = group(QHBoxLayout, spacing=3)
+        self.mode_group = QButtonGroup(self)
+        self.mode_buttons = {}
+        for mode, name in MODES.items():
+            b = button(name, lambda mode=mode: self.choose_mode(mode), "mode")
+            b.setCheckable(True)
+            self.mode_group.addButton(b)
+            self.mode_buttons[mode] = b
+            modes.addWidget(b, 1)
+        self.mode_buttons["single"].setChecked(True)
+        side.addLayout(modes)
+        self.focus_label = label("镜头主角", "sub")
+        side.addLayout(row(self.focus_label, box("track", {})))
+        self.stage_view = combo({k: VIEWS[k] for k in ("auto", "fixed")})
+        self.stage_view.currentIndexChanged.connect(lambda: self.change("stage_view"))
+        self.stage_view.hide()
+        side.addLayout(row("运镜方式", box("view", VIEWS), self.stage_view))
+        lights = box("style", LIGHTS)
+        add_light_swatches(lights)
+        side.addLayout(row("舞台灯光", lights))
         tabs = QTabWidget()
 
         def tab(title):
@@ -219,8 +249,23 @@ class Studio(QMainWindow):
             "音阶根据当前和前后小节推测，只标临近四品，最多 8 个参考音。金色圈为主音，实心亮色为演奏音。"
         )
         self.tab = QCheckBox("同步谱面")
+        self.tab.setToolTip("合奏时可在「读谱轨道」选择单轨谱或多轨浮谱。")
         self.tab.toggled.connect(lambda: self.change("tab"))
-        shot.addLayout(row("演奏提示", self.markers, self.tab))
+        score_controls = group(QVBoxLayout, spacing=8)
+        shot.addLayout(score_controls)
+        score_controls.addLayout(row("演奏提示", self.markers, self.tab))
+        self.notation_label = label("谱面样式", "sub")
+        score_controls.addLayout(row(self.notation_label, box("notation", {})))
+        self.notation_label.hide()
+        self.opts["notation"].hide()
+        self.reader_label = label("读谱轨道", "sub")
+        score_controls.addLayout(row(self.reader_label, box("reader", {})))
+        self.opts["reader"].setToolTip(
+            "选择「多轨浮谱」可同时查看所有入画轨的乐谱。\n"
+            "分区合奏时谱面浮在各自画面上，同台全景时按轨排列。"
+        )
+        self.reader_label.hide()
+        self.opts["reader"].hide()
         self.note = label("", "sub")
         self.note.setWordWrap(True)
         shot.addWidget(self.note)
@@ -236,7 +281,10 @@ class Studio(QMainWindow):
         self.drive = slide(100)
         self.drive.valueChanged.connect(lambda: self.change("drives"))
         self.percent = label("", "stamp")
-        mix.addLayout(row("设置轨道", self.edit_track))
+        self.in_frame = QCheckBox("入画")
+        self.in_frame.hide()
+        self.in_frame.toggled.connect(lambda: self.change("visible"))
+        mix.addLayout(row("设置轨道", self.edit_track, self.in_frame))
         mix.addLayout(row("乐器型号", self.model))
         self.finish_label = label("琴身漆面", "sub")
         self.finish_name = label("", "tag")
@@ -249,9 +297,13 @@ class Studio(QMainWindow):
         mix.addLayout(palette)
         mix.addLayout(row("失真强度", self.drive, self.percent))
         mix.addLayout(row("声音来源", box("mix", MIX)))
-        info = label("漆面按轨道和型号分别记忆。独听使用「镜头主角」选定的轨道。", "sub")
-        info.setWordWrap(True)
-        mix.addWidget(info)
+        self.solo_label = label("独听轨道", "sub")
+        mix.addLayout(row(self.solo_label, box("solo_track", {})))
+        self.solo_label.hide()
+        self.opts["solo_track"].hide()
+        self.mix_info = label("", "sub")
+        self.mix_info.setWordWrap(True)
+        mix.addWidget(self.mix_info)
         mix.addStretch()
         video.addLayout(row("画幅", box("shape", {"wide": "横版   16 ∶ 9", "tall": "竖版   9 ∶ 16"})))
         video.addLayout(
@@ -268,15 +320,16 @@ class Studio(QMainWindow):
             row("画质", box("quality", {"high": "高画质   ·   4× MSAA", "max": "电影   ·   双采样快门"}))
         )
         self.separate = QCheckBox("为每条轨道单独导出视频")
-        self.separate.toggled.connect(
-            lambda yes: self.export_btn.setText("逐轨导出" if yes else "导出视频")
-        )
+        self.separate.toggled.connect(self.export_summary)
         video.addWidget(self.separate)
-        tip = label(
-            "逐轨导出会锁定对应乐器，沿用当前运镜方式和幅度，忽略手动分镜。编码器由程序自动匹配。", "sub"
-        )
-        tip.setWordWrap(True)
-        video.addWidget(tip)
+        self.include_tracks = QCheckBox("同时导出各入画乐器的单独视频")
+        self.include_tracks.setToolTip("每条入画轨单独渲染全画幅视频，使用当前运镜方式和幅度，忽略手动分镜。")
+        self.include_tracks.toggled.connect(self.export_summary)
+        self.include_tracks.hide()
+        video.addWidget(self.include_tracks)
+        self.export_info = label("", "sub")
+        self.export_info.setWordWrap(True)
+        video.addWidget(self.export_info)
         video.addStretch()
         side.addWidget(label("渲染范围    /    播放顺序", "sub"))
         self.first = spin(1, 1, 1)
@@ -390,6 +443,8 @@ class Studio(QMainWindow):
         c = d.cfg
         self.lock = True
         self.audio_key = None
+        if c["mode"] != "single" and c["mix"] == "solo":
+            c["solo_track"] = d.solo_track
         self.t = d.start
         self.title.setTextFormat(Qt.PlainText)
         self.title.setText(d.song["title"])
@@ -397,13 +452,28 @@ class Studio(QMainWindow):
         self.sub.setText(
             f"{len(d.parts)} 轨    ·    {len(d.bars)} 小节    ·    {timecode(d.bars[-1]['end'])}"
         )
-        self.opts["track"].clear()
-        self.opts["track"].addItem("自动切换乐器", -1)
         self.edit_track.clear()
+        notation = self.opts["notation"]
+        notation.clear()
+        has_score = bool(d.song.get("engraved"))
+        notation.setEnabled(has_score)
+        if has_score:
+            for key, name in NOTATION.items():
+                notation.addItem(name, key)
+            notation.setToolTip(
+                "原谱保留小节、时值和演奏技法。可为吉他和贝斯加上五线谱，鼓轨始终使用五线谱。"
+            )
+        else:
+            notation.addItem(f"{NOTATION['simple']} · 无原始谱面", "simple")
+            notation.setToolTip("当前曲目没有原始谱面。导入 Guitar Pro 乐谱后即可选择原谱样式。")
+        self.opts["reader"].clear()
+        self.opts["solo_track"].clear()
         for i, part in enumerate(d.parts):
             name = f"{i + 1:02}   {part.data['name']}"
-            self.opts["track"].addItem(name, i)
             self.edit_track.addItem(name, i)
+            self.opts["reader"].addItem(name, i)
+            self.opts["solo_track"].addItem(name, i)
+        self.opts["reader"].addItem("多轨浮谱 · 所有入画轨", -1)
         for key, widget in self.opts.items():
             widget.setCurrentIndex(widget.findData(c[key]))
         self.first.setRange(1, len(d.bars))
@@ -413,7 +483,10 @@ class Studio(QMainWindow):
         self.motion.setValue(c["motion"])
         self.tab.setChecked(c["tab"])
         self.separate.setChecked(False)
+        self.include_tracks.setChecked(False)
         self.edit_track.setCurrentIndex(max(0, c["track"]))
+        self.mode_buttons[c["mode"]].setChecked(True)
+        self.update_mode()
         self.lock = False
         self.show_part()
         self.refresh()
@@ -431,25 +504,124 @@ class Studio(QMainWindow):
         self.lock = True
         i = self.edit_track.currentIndex()
         c = self.d.cfg
+        self.show_visibility(i)
         part = self.d.parts[i]
-        keys = ("lp", "tele", "prs", "jem") if part.kind == "guitar" else (c["models"][i],)
+        keys = {"guitar": ("lp", "tele", "prs", "jem"), "synth": ("nord", "synth")}.get(
+            part.kind, (c["models"][i],)
+        )
         self.model.clear()
         for key in keys:
             self.model.addItem(MODELS[key], key)
         self.model.setCurrentIndex(self.model.findData(c["models"][i]))
         self.show_finishes(i)
         self.drive.setValue(c["drives"][i])
-        self.percent.setText(f"{self.drive.value()}%" if len(keys) > 1 else "—")
-        self.drive.setEnabled(len(keys) > 1)
+        self.percent.setText(f"{self.drive.value()}%" if part.kind == "guitar" else "—")
+        self.drive.setEnabled(part.kind == "guitar")
         self.model.setEnabled(len(keys) > 1)
         self.lock = False
+
+    def show_visibility(self, track):
+        visible = self.d.cfg["visible"]
+        last = visible == [track]
+        self.in_frame.setChecked(track in visible)
+        self.in_frame.setEnabled(not last)
+        self.in_frame.setToolTip("至少保留一条入画轨道" if last else "只影响画面，不改变混音")
+
+    def export_summary(self):
+        mode = self.d.cfg["mode"] if self.d else "single"
+        self.separate.setVisible(mode == "single")
+        self.separate.setEnabled(mode == "single")
+        self.include_tracks.setVisible(mode == "split")
+        if mode == "split" and self.include_tracks.isChecked():
+            count = len(self.d.visible)
+            sound = {
+                "band": "所有视频共用乐队混音。",
+                "solo": "合奏片保留所选独听轨，单轨片各自独听。",
+                "mute": "所有视频均无声。",
+            }[self.d.cfg["mix"]]
+            self.export_btn.setText(f"导出 {count + 1} 条视频")
+            self.export_info.setText(
+                f"1 条合奏视频和 {count} 条全画幅单轨视频。单轨视频保存在同目录的「文件名-分轨」文件夹中。"
+                + sound
+            )
+        elif mode != "single":
+            self.export_btn.setText("导出合奏视频")
+            self.export_info.setText(
+                f"{len(self.d.visible)} 轨同屏，导出一个 MP4 文件。可在「乐器与声音」选择入画轨道。"
+            )
+        else:
+            self.export_btn.setText("逐轨导出" if self.separate.isChecked() else "导出视频")
+            self.export_info.setText(
+                "逐轨导出会锁定对应乐器，沿用当前运镜方式和幅度，忽略手动分镜。编码器由程序自动匹配。"
+            )
+
+    def update_mode(self):
+        """Reflect an installed project or changed layout while signals are locked."""
+        c = self.d.cfg
+        ensemble = c["mode"] != "single"
+        stage = c["mode"] == "stage"
+        self.opts["view"].setVisible(not stage)
+        self.stage_view.setVisible(stage)
+        self.stage_view.setCurrentIndex(max(0, self.stage_view.findData(c["view"])))
+        self.focus_label.setText("镜头焦点" if ensemble else "镜头主角")
+        focus = self.opts["track"]
+        focus.clear()
+        focus.addItem("自动跟随乐句" if ensemble else "自动切换乐器", -1)
+        for i in self.d.visible:
+            focus.addItem(self.edit_track.itemText(i), i)
+        focus.setCurrentIndex(max(0, focus.findData(c["track"])))
+        self.in_frame.setVisible(ensemble)
+        self.show_visibility(self.edit_track.currentIndex())
+        self.mix_info.setText(
+            "入画、独听和读谱可分别选择。取消入画后，该轨仍会参与乐队合奏。"
+            if ensemble
+            else "漆面按轨道和型号分别记忆。独听使用「镜头主角」选定的轨道。"
+        )
+        self.screen.setCursor(Qt.PointingHandCursor if ensemble else Qt.ArrowCursor)
+        self.show_selectors()
+        self.export_summary()
+
+    def show_selectors(self):
+        c = self.d.cfg
+        ensemble = c["mode"] != "single"
+        for key, caption, visible in (
+            ("notation", self.notation_label, c["tab"]),
+            ("reader", self.reader_label, ensemble and c["tab"]),
+            ("solo_track", self.solo_label, ensemble and c["mix"] == "solo"),
+        ):
+            caption.setVisible(visible)
+            self.opts[key].setVisible(visible)
+        self.opts["solo_track"].setCurrentIndex(self.d.solo_track)
+
+    def choose_mode(self, mode):
+        if not self.d or self.lock or self.d.cfg["mode"] == mode:
+            return
+        c = self.d.cfg
+        # Entering a layout never changes the instrument already being heard.
+        if c["mix"] == "solo":
+            c["track" if mode == "single" else "solo_track"] = self.d.solo_track
+        c["mode"] = mode
+        self.recut(layout=True)
+
+    def pick(self, x, y):
+        if self.d and self.engine and self.d.cfg["mode"] != "single":
+            track = self.engine.pick(x, y)
+            if track is not None:
+                self.focus_track(track)
+
+    def focus_track(self, track):
+        if self.d and not self.lock and track in self.d.visible:
+            box = self.opts["track"]
+            box.setCurrentIndex(box.findData(track))
 
     def show_finishes(self, i):
         c = self.d.cfg
         model = c["models"][i]
         active = c["finishes"][i].get(model, "original")
         choices = list(FINISHES[model])
-        self.finish_label.setText("鼓腔漆面" if model == "tama" else "琴身漆面")
+        self.finish_label.setText(
+            {"tama": "鼓腔漆面", "synth": "面板配色", "nord": "面板配色"}.get(model, "琴身漆面")
+        )
         self.finish_name.setText(FINISHES[model][active])
         for n, paint in enumerate(self.paints):
             paint.setVisible(n < len(choices))
@@ -474,18 +646,33 @@ class Studio(QMainWindow):
         if self.lock or not self.d:
             return
         c = self.d.cfg
+        before = self.sound_id()
         self.lock = True
+        if key == "stage_view":
+            key = "view"
+            self.opts["view"].setCurrentIndex(self.opts["view"].findData(self.stage_view.currentData()))
         if key in self.opts:
             c[key] = self.opts[key].currentData()
-            if c["mix"] == "solo" and c["track"] < 0:
+            if c["mode"] != "single":
+                if key == "mix" and c["mix"] == "solo":
+                    c["solo_track"] = self.edit_track.currentIndex()
+            elif c["mix"] == "solo" and c["track"] < 0:
                 if key == "mix":
                     c["track"] = self.edit_track.currentIndex()
-                    self.opts["track"].setCurrentIndex(c["track"] + 1)
-                else:
+                    self.opts["track"].setCurrentIndex(self.opts["track"].findData(c["track"]))
+                elif key == "track":
                     c["mix"] = "band"
                     self.opts["mix"].setCurrentIndex(0)
-            if c["track"] >= 0 and key in ("track", "mix"):
+            if c["track"] >= 0 and (key == "track" or (key == "mix" and c["mode"] == "single")):
                 self.edit_track.setCurrentIndex(c["track"])
+        elif key == "visible":
+            visible = set(c["visible"])
+            track = self.edit_track.currentIndex()
+            if self.in_frame.isChecked():
+                visible.add(track)
+            elif len(visible) > 1:
+                visible.discard(track)
+            c["visible"] = sorted(visible)
         elif key == "tab":
             c[key] = getattr(self, key).isChecked()
         elif key in ("first", "last"):
@@ -499,21 +686,36 @@ class Studio(QMainWindow):
             c[key][self.edit_track.currentIndex()] = (
                 self.drive.value() if key == "drives" else self.model.currentData()
             )
+        if key in ("tab", "mix"):
+            self.show_selectors()
+        if key == "mix":
+            self.export_summary()
+        if key == "tab" and c["tab"]:
+            # Let Qt finish laying out the extra rows before scrolling a short panel.
+            scroll = self.tabs.widget(0)
+            QTimer.singleShot(0, scroll, lambda: scroll.ensureWidgetVisible(self.opts["notation"], 0, 12))
         self.lock = False
         if key in ("track", "mix", "drives", "models"):
             self.show_part()
-        if key in ("first", "last", "period", "view", "track", "mix"):
-            self.recut()
+        if key in ("first", "last", "period", "view", "track", "mix", "visible"):
+            self.recut(layout=key == "visible")
         else:
             self.strength.setText(f"{c['motion']}%")
             self.spec.setText(f"{' × '.join(map(str, resolution(c)))}    {c['fps']} fps")
             if not self.timer.isActive():
                 self.draw()
-        if self.timer.isActive() and key in ("drives", "first", "last", "track", "mix"):
+        if self.timer.isActive() and before != self.sound_id():
             self.sync_mix()
 
-    def recut(self):
+    def recut(self, layout=False):
+        c = self.d.cfg
+        if layout and c["mode"] != "single" and c["track"] not in c["visible"]:
+            c["track"] = -1
         self.d.direct_shots()
+        if layout:
+            self.lock = True
+            self.update_mode()
+            self.lock = False
         if not self.d.start <= self.t < self.d.end:
             self.t = self.d.start
             if self.timer.isActive():
@@ -523,21 +725,40 @@ class Studio(QMainWindow):
     def refresh(self):
         self.lock = True
         c = self.d.cfg
+        views = KEY_VIEWS if c["track"] >= 0 and self.d.parts[c["track"]].kind == "synth" else VIEWS
+        angles = self.opts["view"]
+        for i in range(angles.count()):
+            angles.setItemText(i, views[angles.itemData(i)])
         self.strength.setText(f"{c['motion']}%")
         self.spec.setText(f"{' × '.join(map(str, resolution(c)))}    {c['fps']} fps")
         self.go.setRange(c["first"], c["last"])
-        self.timeline.concert = self.d
+        self.timeline.bind(self.d)
         self.cues.clear()
         for k in sorted(c["cuts"], key=int):
             if c["first"] <= int(k) <= c["last"]:
                 track, view = c["cuts"][k]
-                self.cues.addItem(f"第 {k} 节  ·  轨 {track + 1}  ·  {VIEWS[view]}", int(k))
+                if track not in self.d.visible:
+                    continue
+                mode = self.d.mode_at(self.d.times[int(k) - 1])
+                if mode == "stage" and view != "fixed":
+                    view = "hero"
+                names = KEY_VIEWS if self.d.parts[track].kind == "synth" else VIEWS
+                framing = names[view] if mode == "single" else MODES[mode]
+                self.cues.addItem(f"第 {k} 节  ·  轨 {track + 1}  ·  {framing}", int(k))
         self.cues.setEnabled(bool(self.cues.count()))
-        self.note.setText(
-            "手动分镜优先，点击时间线定位后按 M 添加下一个镜头。"
-            if self.cues.count()
-            else "自动运镜会跟随乐段切换机位。双击时间线，可以从指定小节开始安排镜头。"
+        self.cues.setPlaceholderText(
+            f"已添加 {self.cues.count()} 个分镜" if self.cues.count() else "尚未添加"
         )
+        if c["mode"] != "single":
+            self.note.setText(
+                "点击乐器或轨名锁定焦点，双击时间线安排分镜。勾选「同步谱面」后可选择「多轨浮谱」。"
+            )
+        else:
+            self.note.setText(
+                "手动分镜优先，点击时间线定位后按 M 添加下一个镜头。"
+                if self.cues.count()
+                else "自动运镜会跟随乐段切换机位。双击时间线，可以从指定小节开始安排镜头。"
+            )
         self.lock = False
         self.draw()
 
@@ -545,11 +766,19 @@ class Studio(QMainWindow):
         self.first.setValue(1)
         self.last.setValue(len(self.d.bars))
 
-    def cut(self):
+    def cut(self, track=-1):
         dialog = CutDialog(self)
+        if track in self.d.visible:
+            dialog.track.setCurrentIndex(dialog.track.findData(track))
         if dialog.exec():
             start = dialog.start.value()
             self.d.cfg["cuts"][str(start)] = [dialog.track.currentData(), dialog.view.currentData()]
+            if dialog.mode is not None:
+                mode = dialog.mode.currentData()
+                if mode:
+                    self.d.cfg["cut_modes"][str(start)] = mode
+                else:
+                    self.d.cfg["cut_modes"].pop(str(start), None)
             if not self.timer.isActive():
                 self.t = self.d.times[start - 1]
             self.recut()
@@ -558,6 +787,7 @@ class Studio(QMainWindow):
         s = self.d.shot_at(self.t)
         if s.custom:
             self.d.cfg["cuts"].pop(str(s.bar), None)
+            self.d.cfg["cut_modes"].pop(str(s.bar), None)
             self.recut()
         else:
             self.status.setText("当前位置是自动分镜，请先定位到手动分镜。")
@@ -579,19 +809,24 @@ class Studio(QMainWindow):
         self.stamp.setText(f"{timecode(t - d.start, True)}   /   {timecode(d.duration, True)}")
         self.lock = True
         self.go.setValue(index + 1)
-        if s.custom:
-            self.cues.setCurrentIndex(self.cues.findData(s.bar))
+        self.cues.setCurrentIndex(self.cues.findData(s.bar) if s.custom else -1)
         self.lock = False
         scale = ""
         if d.cfg["markers"] == "scale" and part.kind != "drums":
             key = part.fingerings.keys[index]
             scale = "    ·    推测 " + (key[:-1] + " 小调" if key.endswith("m") else key + " 大调")
-        view = VIEWS[s.view].split(" / ")[-1 if part.kind == "drums" else 0]
-        if s.view == "macro" and part.kind != "drums":
+        mode = d.mode_at(t)
+        angle = d.split_director.view_at(s.track, t) if mode == "split" else s.view
+        view = VIEWS[angle].split(" / ")[-1 if part.kind == "drums" else 0]
+        if part.kind == "synth":
+            view = KEY_VIEWS[angle]
+        elif angle == "macro" and part.kind != "drums":
             view = "琴弦微距"
-        self.shot.setText(
-            f"{part.data['name'][:23]}    /    {view}    ·    {d.bars[index]['bpm']} BPM{scale}"
-        )
+        if mode == "stage":
+            view = VIEWS["fixed" if angle == "fixed" else "hero"]
+        prefix = f"{MODES[mode]}  ·  {len(d.visible)} 轨    /    " if mode != "single" else ""
+        text = f"{prefix}{part.data['name'][:23]}    /    {view}    ·    {d.bars[index]['bpm']} BPM{scale}"
+        self.shot.setText(text)
 
     def goto(self, i):
         if not self.lock and self.d and i:
@@ -608,13 +843,15 @@ class Studio(QMainWindow):
 
     def sound_id(self):
         c = self.d.cfg
+        solo = self.d.solo_track
+        drives = tuple(c["drives"]) if c["mix"] == "band" else None
         return (
             id(self.d.song),
             c["first"],
             c["last"],
             c["mix"],
-            c["track"] if c["mix"] == "solo" else -1,
-            tuple(c["drives"]) if c["mix"] == "band" else c["drives"][c["track"]],
+            solo if c["mix"] == "solo" else -1,
+            c["drives"][solo] if c["mix"] == "solo" else drives,
         )
 
     def reposition(self):
@@ -767,6 +1004,8 @@ class Studio(QMainWindow):
         return path if path.suffix.lower() == suffix else Path(fn + suffix)
 
     def finished_file(self, path):
+        if not isinstance(path, Path):
+            raise RuntimeError("任务没有返回保存路径，无法确认文件已写入。")
         self.folder = path.parent
         self.latest = path
         self.status.setText(f"已保存    {path}")
@@ -803,21 +1042,18 @@ class Studio(QMainWindow):
         self.worker(write, self.finished_file, "正在渲染高分辨率静帧")
 
     def render(self):
-        if self.separate.isChecked():
+        if self.d.cfg["mode"] == "single" and self.separate.isChecked():
             self.pause()
             where = QFileDialog.getExistingDirectory(self, "选择逐轨视频保存位置", str(self.folder))
             if not where:
                 return
             dest = Path(where) / time.strftime("BandBuddy-%Y%m%d-%H%M%S")
-            jobs = []
-            for i, part in enumerate(self.d.parts):
-                c = dict(copy.deepcopy(self.d.cfg), track=i, cuts={})
-                jobs.append((Concert(self.d.song, c), dest / f"{i + 1:02}-{c['models'][i]}.mp4"))
-            self.render_jobs(jobs)
+            self.render_jobs(track_jobs(self.d, dest))
         else:
-            path = self.destination(".mp4", "导出视频")
+            batch = self.d.cfg["mode"] == "split" and self.include_tracks.isChecked()
+            path = self.destination(".mp4", "保存合奏视频" if batch else "导出视频")
             if path:
-                self.render_jobs([(self.d, path)])
+                self.render_jobs(split_jobs(self.d, path) if batch else [(self.d, path)])
 
     def render_jobs(self, jobs):
         cached = self.wav if self.audio_key == self.sound_id() else None
@@ -827,7 +1063,11 @@ class Studio(QMainWindow):
 
         def done(path):
             self.finished_file(path)
-            if len(jobs) > 1:
+            if len(jobs) > 1 and jobs[0][0].cfg["mode"] == "split":
+                folder = jobs[1][1].parent
+                self.status.setText(f"已导出合奏视频和 {len(jobs) - 1} 条单轨视频    {folder.name}")
+                self.status.setToolTip(f"{path}\n{folder}")
+            elif len(jobs) > 1:
                 self.status.setText(f"已导出 {len(jobs)} 条视频    {path.parent}")
 
         self.worker(run, done, "正在准备渲染…")

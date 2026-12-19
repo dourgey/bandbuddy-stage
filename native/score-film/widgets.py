@@ -1,7 +1,16 @@
 """Native preview monitor, cut strip and small Qt controls."""
 
-from PySide6.QtCore import Qt, QRectF, QPointF, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen, QImage, QLinearGradient, QRadialGradient
+from PySide6.QtCore import Qt, QRectF, QPointF, Signal, QSize
+from PySide6.QtGui import (
+    QColor,
+    QIcon,
+    QPainter,
+    QPen,
+    QImage,
+    QLinearGradient,
+    QPixmap,
+    QRadialGradient,
+)
 from PySide6.QtWidgets import (
     QWidget,
     QPushButton,
@@ -17,21 +26,25 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QAbstractButton,
 )
-from concert import VIEWS, timecode
+from concert import KEY_VIEWS, MODES, VIEWS, timecode
+from lighting import PRESETS
 
 SKIN = """
-QWidget {color:#e9eaf0; font: 13px "Microsoft YaHei UI"; background:transparent;}
+QWidget {color:#e9eaf0; font: 13px "@family@"; background:transparent;}
+Timeline {font-size:12px;}
 QMainWindow, QDialog, QMessageBox, QToolTip {background:#101115;}
 QFrame#sidebar, QFrame#row, QFrame#foot {background:#191b21; border:1px solid #282b32; border-radius:10px;}
-QLabel#brand {font:700 19px "Segoe UI"; color:#f2f4f7;}
-QLabel#badge {font:700 12px "Segoe UI"; letter-spacing:2px; color:#fac17c;}
+QLabel#brand {font-size:19px; font-weight:700; color:#f2f4f7;}
+QLabel#badge {font-size:12px; font-weight:700; letter-spacing:2px; color:#fac17c;}
 QLabel#title {font-size:16px; font-weight:bold; color:#f4f5f8;}
 QLabel#sub {color:#999eae; font-size:12px;}
 QLabel#tag {color:#f6bb79; font-size:12px; font-weight:bold;}
-QLabel#stamp {font:600 13px "Consolas"; color:#ffcf8a;}
+QLabel#stamp {font-weight:600; color:#ffcf8a;}
 QPushButton, QComboBox, QSpinBox {background:#252832; border:1px solid #353943; border-radius:6px; padding:6px 10px; min-height:18px;}
 QPushButton:hover, QComboBox:hover, QSpinBox:hover {background:#303440; border-color:#525868;}
 QPushButton:pressed {background:#444b56;}
+QPushButton#mode {padding:5px 2px; color:#c5cad5;}
+QPushButton#mode:checked {background:#46372a; color:#ffd091; border:1px solid #be925d; font-weight:bold;}
 QPushButton#cta {background:#ffbf75; color:#231a14; font-weight:bold; border:1px solid #ffcb8d; padding:7px 17px;}
 QPushButton#cta:hover {background:#ffd39e;}
 QPushButton#flat {background:#1b1d24; border:1px solid #343742; color:#bfc5d4;}
@@ -153,6 +166,31 @@ def combo(options):
     return box
 
 
+def add_light_swatches(box):
+    """Use the same left and right lights as the renderer, including in the collapsed control."""
+
+    def display(rgb):
+        peak = max(1.0, *rgb)
+        return QColor.fromRgbF(*((value / peak) ** 0.5 for value in rgb))
+
+    size = QSize(34, 14)
+    box.setIconSize(size)
+    for index in range(box.count()):
+        left, right, _ = PRESETS[box.itemData(index)].stage
+        gradient = QLinearGradient(5, 0, 27, 0)
+        gradient.setColorAt(0, display(left))
+        gradient.setColorAt(1, display(right))
+        pixmap = QPixmap(size * 3)
+        pixmap.setDevicePixelRatio(3)
+        pixmap.fill(Qt.transparent)
+        with QPainter(pixmap) as painter:
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setPen(QPen(QColor(255, 255, 255, 65), 1))
+            painter.setBrush(gradient)
+            painter.drawRoundedRect(QRectF(0.5, 1.5, 31, 11), 4, 4)
+        box.setItemIcon(index, QIcon(pixmap))
+
+
 def spin(first, last, value):
     w = Number()
     w.setRange(first, last)
@@ -194,6 +232,8 @@ def panel(name):
 
 
 class Monitor(QWidget):
+    picked = Signal(float, float)
+
     def __init__(self):
         super().__init__()
         self.setMinimumSize(380, 180)
@@ -204,6 +244,19 @@ class Monitor(QWidget):
         self.img = QImage(data, *size, QImage.Format_RGBA8888).copy()
         self.update()
 
+    def image_rect(self):
+        rect = QRectF(self.rect())
+        rect.setSize(self.img.size().scaled(self.size(), Qt.KeepAspectRatio).toSizeF())
+        rect.moveCenter(QRectF(self.rect()).center())
+        return rect
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and not self.img.isNull():
+            rect = self.image_rect()
+            if rect.contains(event.position()):
+                pos = event.position() - rect.topLeft()
+                self.picked.emit(pos.x() / rect.width(), pos.y() / rect.height())
+
     def paintEvent(self, event):
         p = QPainter(self)
         p.fillRect(self.rect(), QColor("#090a0d"))
@@ -211,40 +264,129 @@ class Monitor(QWidget):
             p.setPen(QColor("#b2b8c3"))
             p.drawText(self.rect(), Qt.AlignCenter, "正在准备舞台…")
         else:
-            r = QRectF(self.rect())
-            size = self.img.size().scaled(self.size(), Qt.KeepAspectRatio)
-            r.setSize(size.toSizeF())
-            r.moveCenter(QRectF(self.rect()).center())
             p.setRenderHint(QPainter.SmoothPixmapTransform)
-            p.drawImage(r, self.img)
+            p.drawImage(self.image_rect(), self.img)
         p.end()
 
 
 class Timeline(QWidget):
     seek = Signal(float)
-    edit = Signal()
+    edit = Signal(int)
+    focus_track = Signal(int)
     tones = ("#ae7d4b", "#5788a8", "#6b77ad", "#9d6494", "#669488", "#937dbe")
+    row_height = 20
+    max_rows = 5
 
     def __init__(self):
         super().__init__()
         self.setFixedHeight(76)
         self.concert = None
         self.time = 0.0
+        self.tracks = ()
+        self.top = 0
         self.setCursor(Qt.PointingHandCursor)
         self.setToolTip("点击或拖动定位，双击添加分镜")
 
+    def bind(self, concert):
+        tracks = concert.visible if concert.cfg["mode"] != "single" else ()
+        if self.concert is not concert or self.tracks != tracks:
+            self.top = 0
+        self.concert = concert
+        self.tracks = tracks
+        self.lanes = None
+        self.setFixedHeight(max(76, 28 + min(self.max_rows, len(tracks)) * self.row_height))
+        tip = "点击或拖动定位，双击添加分镜"
+        if tracks:
+            tip += "，点击轨名锁定焦点"
+            if len(tracks) > self.max_rows:
+                tip += "，滚轮查看其他轨道"
+        self.setToolTip(tip)
+        self.update()
+
+    def wheelEvent(self, event):
+        if len(self.tracks) > self.max_rows:
+            step = -1 if event.angleDelta().y() > 0 else 1
+            self.top = max(0, min(self.top + step, len(self.tracks) - self.max_rows))
+            self.lanes = None
+            self.update()
+        else:
+            event.ignore()
+
+    def track_at(self, pos):
+        row = int((pos.y() - 23) // self.row_height)
+        if 0 <= row < min(self.max_rows, len(self.tracks)):
+            return self.tracks[self.top + row]
+        return -1
+
+    def origin(self):
+        return max(104, min(156, self.width() // 6)) if self.tracks else 6
+
     def mousePressEvent(self, e):
+        if self.tracks and e.position().x() < self.origin():
+            track = self.track_at(e.position())
+            if track >= 0:
+                self.focus_track.emit(track)
+        else:
+            self.seek_to(e.position().x())
+
+    def seek_to(self, x):
         if self.concert:
-            pos = max(0, min(1, (e.position().x() - 6) / (self.width() - 12)))
+            left = self.origin()
+            pos = max(0, min(1, (x - left) / (self.width() - left - 6)))
             self.seek.emit(self.concert.start + self.concert.duration * pos)
 
     def mouseMoveEvent(self, e):
-        if e.buttons():
-            self.mousePressEvent(e)
+        if e.buttons() and (not self.tracks or e.position().x() >= self.origin()):
+            self.seek_to(e.position().x())
 
     def mouseDoubleClickEvent(self, e):
+        if self.tracks and e.position().x() < self.origin():
+            return
         self.mousePressEvent(e)
-        self.edit.emit()
+        self.edit.emit(self.track_at(e.position()))
+
+    def draw_lanes(self, left, scale):
+        """Cache notes in score time. Only the playhead and current focus change per frame."""
+        d = self.concert
+        img = QImage(self.size(), QImage.Format_ARGB32_Premultiplied)
+        img.fill(Qt.transparent)
+        p = QPainter(img)
+        p.setFont(self.font())
+        tracks = self.tracks[self.top : self.top + self.max_rows]
+        width = self.width() - 6 - left
+        if len(self.tracks) > self.max_rows:
+            p.setPen(QColor("#a6aab5"))
+            p.drawText(QPointF(5, 14), f"↕  {self.top + 1}–{self.top + len(tracks)} / {len(self.tracks)}")
+        for j, track in enumerate(tracks):
+            y = 23 + self.row_height * j
+            tint = QColor(self.tones[track % len(self.tones)]).lighter(150)
+            p.setPen(tint)
+            part = d.parts[track]
+            name = f"{track + 1:02}  {part.data['name']}"
+            p.drawText(QPointF(6, y + 12), p.fontMetrics().elidedText(name, Qt.ElideRight, left - 12))
+            p.fillRect(QRectF(left, y, width, 15), QColor("#272a33"))
+            tint.setAlpha(185)
+            for note in part.sounding(d.start, d.end):
+                a = max(d.start, note["start"])
+                x = (a - d.start) * scale
+                length = min(width - x, max(1.5, (min(note["end"], d.end) - a) * scale - 1))
+                line = 5 if note.get("target") in ("Kick", "Snare") else (note.get("string") or 1) - 1
+                p.fillRect(QRectF(left + x, y + 1 + min(5, line) * 1.6, length, 5), tint)
+        next_label = left
+        for i in range(d.cfg["first"] - 1, d.cfg["last"]):
+            x = left + (d.times[i] - d.start) * scale
+            if x >= next_label and x < self.width() - 33:
+                p.setPen(QColor("#a6aab5"))
+                p.drawText(QPointF(x, 14), str(i + 1))
+                p.fillRect(QRectF(x, 18, 1, self.height() - 25), QColor(200, 210, 226, 48))
+                next_label = x + 48
+        for shot in d.shots:
+            if shot.custom and shot.track in tracks:
+                x = left + (shot.start - d.start) * scale
+                y = 23 + self.row_height * tracks.index(shot.track)
+                p.fillRect(QRectF(x, y, max(2, (shot.end - shot.start) * scale), 2), QColor("#ffcd89"))
+        p.end()
+        return img
 
     def paintEvent(self, event):
         d = self.concert
@@ -252,9 +394,27 @@ class Timeline(QWidget):
             return
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        w = self.width() - 12
+        left = self.origin()
+        w = self.width() - 6 - left
         scale = w / d.duration
-        p.setFont(QFont("Segoe UI", 9))
+        if self.tracks:
+            if self.lanes is None or self.lanes.size() != self.size():
+                self.lanes = self.draw_lanes(left, scale)
+            p.drawImage(0, 0, self.lanes)
+            index = self.tracks.index(d.shot_at(self.time).track) - self.top
+            if 0 <= index < self.max_rows:
+                p.fillRect(QRectF(0, 23 + self.row_height * index, 2, 15), QColor("#ffcd89"))
+        else:
+            self.draw_shots(p, d, w, scale)
+        x = left + (self.time - d.start) * scale
+        p.setPen(QPen(QColor("#ffdaad"), 1.8))
+        p.drawLine(QPointF(x, 18), QPointF(x, self.height() - 6))
+        p.setBrush(QColor("#ffdaad"))
+        p.drawEllipse(QPointF(x, 20), 3, 3)
+        p.end()
+
+    def draw_shots(self, p, d, w, scale):
+        p.setFont(self.font())
         step = next((x for x in (1, 2, 5, 10, 15, 30, 60, 90, 120, 300, 600) if x * scale > 57), 600)
         for t in range(0, int(d.duration) + 1, step):
             x = 6 + t * scale
@@ -273,19 +433,14 @@ class Timeline(QWidget):
             if s.custom:
                 p.fillRect(QRectF(x, 26, width, 3), QColor("#ffcd89"))
             if width > 46:
-                text = f"{s.track + 1}    {VIEWS[s.view]}"
+                names = KEY_VIEWS if d.parts[s.track].kind == "synth" else VIEWS
+                text = f"{s.track + 1}    {names[s.view]}"
                 p.setPen(QColor("#fff0de"))
                 p.drawText(
                     QRectF(x + 6, 26, width - 10, 36),
                     Qt.AlignVCenter,
                     p.fontMetrics().elidedText(text, Qt.ElideRight, int(width) - 10),
                 )
-        x = 6 + (self.time - d.start) * scale
-        p.setPen(QPen(QColor("#ffdaad"), 1.8))
-        p.drawLine(QPointF(x, 18), QPointF(x, 70))
-        p.setBrush(QColor("#ffdaad"))
-        p.drawEllipse(QPointF(x, 20), 3, 3)
-        p.end()
 
 
 class CutDialog(QDialog):
@@ -299,13 +454,25 @@ class CutDialog(QDialog):
         layout = group(QVBoxLayout, self, 20, 12)
         self.start = spin(c["first"], c["last"], d.bar_at(t) + 1)
         layout.addLayout(row("起始小节", self.start))
-        self.track = combo({j: p.data["name"] for j, p in enumerate(d.parts)})
-        self.track.setCurrentIndex(s.track)
-        self.view = combo({k: v for k, v in VIEWS.items() if k != "auto"})
-        self.view.setCurrentIndex(self.view.findData(s.view))
+        self.project_mode = c["mode"]
+        self.mode = None
+        if self.project_mode != "single":
+            self.mode = combo({"": "沿用工程", "split": MODES["split"], "stage": MODES["stage"]})
+            override = c["cut_modes"].get(str(self.start.value()), "")
+            self.mode.setCurrentIndex(self.mode.findData(override))
+            self.mode.currentIndexChanged.connect(self.refresh_views)
+            layout.addLayout(row("画面模式", self.mode))
+        self.track = combo({j: f"{j + 1:02}   {d.parts[j].data['name']}" for j in d.visible})
+        self.track.setCurrentIndex(self.track.findData(s.track))
+        self.keyboard_tracks = {j for j in d.visible if d.parts[j].kind == "synth"}
+        self.track.currentIndexChanged.connect(self.refresh_views)
+        self.view = combo({})
         layout.addLayout(row("乐器轨道", self.track))
         layout.addLayout(row("镜头类型", self.view))
-        layout.addWidget(label("镜头持续到下一个手动分镜或片段结尾。", "sub"))
+        self.hint = label("", "sub")
+        layout.addWidget(self.hint)
+        self.refresh_views()
+        self.view.setCurrentIndex(max(0, self.view.findData(s.view)))
         buttons = QDialogButtonBox()
         ok = buttons.addButton("应用分镜", QDialogButtonBox.AcceptRole)
         ok.setObjectName("cta")
@@ -313,3 +480,19 @@ class CutDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    def refresh_views(self):
+        mode = (self.mode.currentData() if self.mode else None) or self.project_mode
+        previous = self.view.currentData()
+        self.view.clear()
+        views = KEY_VIEWS if self.track.currentData() in self.keyboard_tracks else VIEWS
+        for key, name in views.items():
+            if key != "auto" and (mode != "stage" or key in ("hero", "fixed")):
+                self.view.addItem(name, key)
+        self.view.setCurrentIndex(max(0, self.view.findData(previous)))
+        hints = {
+            "single": "镜头持续到下一个手动分镜或片段结尾。",
+            "split": "仅调整所选分区的镜头，其他乐器仍在原位。",
+            "stage": "镜头偏向所选轨，保留完整的乐队画面。",
+        }
+        self.hint.setText(hints[mode])

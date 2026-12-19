@@ -21,6 +21,10 @@ https://nodejs.org/dist/v24.19.0/
 alphaTab 1.9.0 — MPL 2.0, JS and license in _internal/guitar/vendor
 https://github.com/CoderLine/alphaTab/tree/v1.9.0/packages/alphatab
 https://github.com/CoderLine/alphaTab
+Bravura music font — SIL Open Font License 1.1, _internal/guitar/vendor/Bravura-OFL.txt
+resvg 0.2.0 — MIT, see resvg-LICENSE.txt
+本软件使用小米 MiSans 字体。MiSans is used in this application under Xiaomi's
+MiSans Font Intellectual Property License Agreement. https://hyperos.mi.com/font/zh/download
 FFmpeg essentials 9.0.2, GPL version 3, unmodified Gyan build
 https://www.gyan.dev/ffmpeg/builds/   https://ffmpeg.org/releases/
 https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz

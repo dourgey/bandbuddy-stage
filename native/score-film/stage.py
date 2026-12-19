@@ -5,12 +5,7 @@ from functools import lru_cache
 import moderngl
 import numpy as np
 
-_PALETTES = {
-    # Key, rim, haze. Linear light.
-    "amber": ((1.00, 0.348, 0.080), (0.102, 0.403, 1.0), (0.18, 0.23, 0.34)),
-    "blue": ((0.167, 0.470, 1.00), (0.666, 0.883, 1.0), (0.09, 0.18, 0.40)),
-    "rose": ((1.00, 0.046, 0.238), (0.156, 0.193, 1.0), (0.22, 0.12, 0.40)),
-}
+from lighting import PRESETS
 
 
 def _noise_map():
@@ -36,9 +31,10 @@ def _noise_map():
 _VERTEX = """
 #version 330
 out vec2 uv;
+uniform vec4 region;
 void main() {
     vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
-    uv = p;
+    uv = region.xy + p * region.zw;
     gl_Position = vec4(p * 2. - 1., 1., 1.);
 }
 """
@@ -48,6 +44,7 @@ _FRAGMENT = """
 in vec2 uv;
 out vec4 outColor;
 uniform vec3 keyColor, rimColor, fogColor;
+uniform bool duo, aurora, sunset, violet, silver;
 uniform float t, aspect, pulse, pixel;
 uniform vec3 motion;
 uniform sampler2D noiseMap;
@@ -122,6 +119,22 @@ float truss(vec2 p, float blur) {
         exp2(-sq(crossbar/b)) * (1.-smoothstep(.018,.027+b,h)));
 }
 
+// Folded waves of light in the haze. Vary the curtain's height, colour and
+// striation density independently, and reflect the same folds below the deck.
+vec3 curtain(vec2 p, float blur) {
+    float x = p.x + .15*p.y;
+    float wave = sin(5.7*x + .34*t) + .48*sin(10.6*x - .21*t);
+    float y = p.y - .152 - .088*wave;
+    float v = x*.48 + .028*wave + .026*t;
+    float threads = texture(noiseMap,vec2(v,.17 + .036*y)).g;
+    float folds = texture(noiseMap,vec2(v*2.71,.425 + .047*y)).b;
+    float glow = exp2(-sq(y/(.045+blur))) * .19 + exp2(-sq((y-.055)/.19)) * .13;
+    float veil = smoothstep(-.03-blur,.05+blur,y)*exp2(-sq(y/.34));
+    float hue = smoothstep(-.82,.86,sin(3.1*x-.20*t)+1.65*y);
+    vec3 ink = mix(keyColor,rimColor,hue);
+    return ink*(glow + veil*(.035+.17*folds))*(.16+threads*threads*1.26);
+}
+
 void main() {
     vec2 pos = (uv-.5)*vec2(aspect, 1.);
     float macro = motion.z;
@@ -157,12 +170,49 @@ void main() {
     vec2 mirror = vec2(p.x + scatter, abs(height)-.273);
     color += vec3(.0014,.0022,.0045)*wet*shine;
 
+    // Shared coordinates keep the backdrop continuous across split-screen cameras.
+    float beat = 1. + .18*pulse;
+    float house = 1.;
+    if (duo) {
+        // A wide wash from each wing keeps the centre soft even on portrait shots.
+        float wing = abs(uv.x-.5)*2.;
+        float wash = (.018+.125*wing*wing)*(.67+.33*smoke.y);
+        color += vec3(wash*fog*beat*(1.-.60*wet));
+        color += vec3(.042*wing*fogLine*smoke.y*beat);
+        house = 1.19;
+    } else if (aurora) {
+        vec3 veil = curtain(mix(p,mirror,wet),focus+.07*wet);
+        color += veil*(.36+.92*fog)*mix(1.,.28*shine,wet)*beat;
+        house = .38;
+    } else if (sunset) {
+        float x = p.x + .05*sin(.17*t);
+        float horizon = height - .106;
+        float core = exp2(-sq(horizon/.107)-sq(x/.57));
+        vec3 heat = mix(rimColor,keyColor,exp2(-sq(x/.54)-sq(horizon/.31)));
+        color += heat*(.39*core+.16*exp2(-sq(horizon/.275)))*fog*beat*(1.-.93*wet);
+        color += keyColor*exp2(-sq((mirror.x+scatter)/.32))*shine*wet*.115;
+        house = .65;
+    } else if (silver) {
+        // An overhead white follow spot and its moving, foreshortened pool.
+        float aim = span*.32*sin(.52*t);
+        vec2 d = p - vec2(-.10*span,.548);
+        vec2 axis = normalize(vec2(aim,-1.));
+        float poolX = d.x - aim*.821 + scatter*.35;
+        float cone = shaft(d,axis,.29,2.,focus) + .27*shaft(d,axis,.18,5.,focus);
+        float pool = exp2(-sq(poolX/.25)-sq((height+.067)/.054));
+        color += keyColor*beat*(1.78*fog*cone*(1.-wet)+.22*pool*shine*wet);
+        house = .135;
+    } else if (violet) {
+        house = .42;
+    }
+
     for (int side=0;side<2;side++) {
         float s = float(side);
         float signX = s*2.-1.;
         vec2 q = vec2(p.x*signX, p.y);
         vec3 key = side==0 ? keyColor : rimColor;
         vec3 rim = side==0 ? rimColor : keyColor;
+        if (duo) rim = key;
         float off = .4 + s*5.;
         float pan = sin(.674*t + off);
         float roll = sin(.468*t + off*.86);
@@ -250,9 +300,47 @@ void main() {
             }
         }
         float streak = exp2(-sq(delta.y/.0017)-sq(delta.x/.27));
-        color += flash * ((sky*fog + rig*(.64+.36*smoke.x))*(1.-wet)
+        color += house*flash * ((sky*fog + rig*(.64+.36*smoke.x))*(1.-wet)
             + reflection*shine*wet*.88 + rim*streak*.025);
-        color += key*fogLine*exp2(-sq((q.x-span*.59)/.37)) * .015 * sq(smoke.z);
+        color += house*key*fogLine*exp2(-sq((q.x-span*.59)/.37)) * .015 * sq(smoke.z);
+
+        if (violet) {
+            // Symmetric moving fans in the haze, with a reflected shaft on the floor.
+            vec2 origin = vec2(span*.80,-.244);
+            vec2 beamPos = mix(q,vec2(mirror.x*signX,mirror.y),wet)-origin;
+            vec3 fan = vec3(0.);
+            for (int i=0; i<5; i++) {
+                float k = float(i);
+                float lean = (.23 + .28*k + .20*pan + .078*k*roll)*span*1.52;
+                vec2 dir = normalize(vec2(-lean,1.));
+                float extent = dot(beamPos,dir);
+                float width = .0027 + .011*max(0.,extent) + .48*focus + wet*.023;
+                float line = dot(beamPos,vec2(dir.y,-dir.x))/width;
+                float ray = (exp2(-sq(line))+.18*exp2(-.058*sq(line)));
+                ray *= smoothstep(-.01,.02,extent)*exp2(-sq(extent/.74));
+                fan += mix(key,vec3(.79,.59,1.),.115*k)*ray*(.57+.18*sin(t*1.42+off+k));
+            }
+            color += beat*fan*fog*mix(1.,.16*shine,wet);
+            color += key*exp2(-dot(beamPos,beamPos)*168.)*.32*beat;
+        } else if (sunset) {
+            // A bank of amber footlights spreading behind the instruments.
+            vec2 source = q-vec2(span*.64,-.207);
+            float fan = 0.;
+            for (int i=0; i<4; i++) {
+                float k = float(i);
+                vec2 dir = normalize(vec2((k*.43-.82+.16*pan)*span,1.));
+                fan += shaft(source,dir,.056,.71*k,focus);
+            }
+            color += mix(keyColor,rimColor,.32)*beat*fog*fan*.54*(1.-wet);
+        }
+    }
+    if (duo) {
+        // Re-light crossover beams in the colour of their side of the stage.
+        // Use full-image X, independent of orbit, model position or tile count.
+        vec3 ink = mix(keyColor,rimColor,smoothstep(.24,.76,uv.x));
+        float power = max(max(color.r,color.b),color.g);
+        ink /= max(max(ink.r,ink.b),ink.g);
+        color = power*mix(ink,vec3(1.),.018 + .44*smoothstep(.18,1.9,power));
     }
     // Suspended particles on three focal planes.
     vec2 flow = vec2(-t*.014, -.01*t);
@@ -279,9 +367,11 @@ class Stage:
         self.noise.filter = (moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR)
         self.program["noiseMap"] = 0
 
-    def draw(self, t, aspect, style, pulse, motion, size):
+    def draw(self, t, aspect, style, pulse, motion, size, region=(0, 0, 1, 1)):
         self.ctx.disable(moderngl.DEPTH_TEST | moderngl.CULL_FACE | moderngl.BLEND)
-        key, rim, fog = _PALETTES.get(style, _PALETTES["amber"])
+        key, rim, fog = PRESETS[style].stage
+        for name in ("duo", "aurora", "sunset", "violet", "silver"):
+            self.program[name].value = style == name
         for name, value in (
             ("keyColor", key),
             ("rimColor", rim),
@@ -291,6 +381,7 @@ class Stage:
             ("pulse", pulse),
             ("motion", tuple(motion)),
             ("pixel", 1.0 / size[1]),
+            ("region", region),
         ):
             self.program[name].value = value
         self.noise.use(0)
@@ -341,7 +432,8 @@ def foot(model, vp):
 
 
 FLOOR = """
-uniform vec2 foot;
+uniform int footCount;
+uniform vec3 feet[8];
 
 vec2 floorNoise(vec2 p) {
     vec3 q = fract(p.xyx * vec3(.1031,.1030,.0973));
@@ -351,7 +443,7 @@ vec2 floorNoise(vec2 p) {
 
 // Depth isolates the instrument from the stage. The reflection is compressed
 // in perspective and grows rougher with distance from the contact plane.
-vec3 ground(vec3 c, vec2 uv, float amount) {
+vec3 ground(vec3 c, vec2 uv, float amount, vec2 foot) {
     float plane = min(.213, foot.y-.003);
     if (amount<=.0 || uv.y>plane+.061 || plane<=.005 ||
         textureLod(zbuf,uv,0.).r < .99999) return c;

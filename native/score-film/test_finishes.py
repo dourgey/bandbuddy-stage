@@ -43,9 +43,13 @@ class PaintTests(unittest.TestCase):
         engine = Engine((640, 360), "high")
         self.addCleanup(engine.close)
         song = read_score(None)
+        # The demo has no keyboard. Reuse its written melody on a synth track
+        # so both keyboard finishes exercise their own mesh and camera.
+        keys = len(song["tracks"])
+        song["tracks"].append(dict(song["tracks"][0], kind="synth", program=81, tuning=[]))
         for model, palette in FINISHES.items():
             with self.subTest(model=model):
-                track = {"bass": 2, "tama": 3}.get(model, 0)
+                track = {"bass": 2, "tama": 3, "synth": keys, "nord": keys}.get(model, 0)
                 cfg = settings(song)
                 cfg.update(track=track, view="fixed", markers="off")
                 cfg["models"][track] = model
@@ -59,7 +63,7 @@ class PaintTests(unittest.TestCase):
                 original = snapshot("original")
                 changed = snapshot(list(palette)[1])
                 self.assertGreater(np.max(np.abs(original.astype(int) - changed)), 30)
-                if model != "tama":
+                if concert.parts[track].kind in ("guitar", "bass"):
                     np.testing.assert_array_equal(original[:, :240], changed[:, :240])
                 np.testing.assert_array_equal(original, snapshot("original"))
                 self.assertEqual(engine.ctx.error, "GL_NO_ERROR")

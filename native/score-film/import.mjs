@@ -2,6 +2,7 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { engrave } from './engrave.mjs'
 
 // Decide sticking once for the entire performance. A sliding look-behind
 // window alone could reverse the hands halfway through a long snare roll.
@@ -23,9 +24,9 @@ function assignSticks(notes) {
 
 async function convert(folder, input) {
   const load = name => import(pathToFileURL(join(folder, name)).href)
-  const { parseScore, buildSong } = await load('score.js')
+  const { parseScore, buildSong, isSynth } = await load('score.js')
   const { indexPerformance } = await load('music.js')
-  const parsed = input === ':demo:' ? null : parseScore(new Uint8Array(readFileSync(input)))
+  const parsed = input === ':demo:' ? null : parseScore(new Uint8Array(readFileSync(input)), { includeSynths: true })
   const song = parsed ? buildSong(parsed) : (await load('demo.js')).demo
   const dynamics = new Map()
   for (const track of parsed?.score.tracks || []) {
@@ -37,12 +38,17 @@ async function convert(folder, input) {
       }
     }
   }
+  const other = song.backing.filter(t => t.visual).map(t => ({ ...t.visual, id: t.id, volume: t.volume, pan: t.pan }))
+  // Keep old project indices stable. Synth lines written on a guitar staff
+  // retain their original slot and pitches. Newly supported keys append last.
   const instruments = [
-    ...song.tracks.map(t => ({ ...t, kind: 'guitar' })),
-    ...song.backing.filter(t => t.visual).map(t => ({ ...t.visual, id: t.id, volume: t.volume, pan: t.pan }))
+    ...song.tracks.map(t => ({ ...t, kind: parsed && isSynth(parsed.score.tracks[t.id]) ? 'synth' : 'guitar' })),
+    ...other.filter(t => t.kind !== 'synth'),
+    ...other.filter(t => t.kind === 'synth')
   ]
   const tracks = instruments.map(t => {
-    const { id, name, kind, capo = 0, tuning, notes, measures, volume, pan } = indexPerformance(t)
+    const { id, name, kind, capo = 0, tuning, notes, measures, volume, pan } =
+      t.kind === 'synth' ? { ...t, measures: t.bars } : indexPerformance(t)
     const program = parsed?.score.tracks[id].playbackInfo.program ?? (kind === 'guitar' ? 30 : 0)
     for (const n of notes) Object.assign(n, dynamics.get(n.sourceId))
     if (kind === 'drums') assignSticks(notes)
@@ -52,7 +58,8 @@ async function convert(folder, input) {
       measures: measures.map(({ notes: onsets, ...bar }) => bar)
     }
   })
-  return { title: song.title || '', artist: parsed?.artist || '', tracks,
+  const engraved = !!parsed && engrave(await load('vendor/alphaTab.js'), parsed.score, tracks)
+  return { title: song.title || '', artist: parsed?.artist || '', tracks, engraved,
     omitted: song.backing.filter(t => !t.visual).map(t => t.name) }
 }
 

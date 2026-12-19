@@ -32,6 +32,14 @@ _FENDER = {
 }
 
 _PAINTS = {
+    "synth": {
+        "original": Paint("原色 · SE 渐变红", "#c32c2c"),
+        "graphite": Paint("石墨黑", "#30333b", metallic=0.24, roughness=0.35),
+        "titanium": Paint("钛银", "#8d9198", metallic=0.42),
+        "night": Paint("深海蓝", "#305083", metallic=0.28),
+        "forest": Paint("松石绿", "#20655f", metallic=0.21),
+        "wine": Paint("勃艮第红", "#822738", metallic=0.2),
+    },
     "lp": {
         "original": Paint("原色 · 金顶", "#ce9743"),
         "cherry": Paint("经典樱桃渐变", "#ffb74c", "#d83914", "#811010"),
@@ -72,12 +80,15 @@ _PAINTS = {
     },
 }
 
+_PAINTS["nord"] = {**_PAINTS["synth"], "original": Paint("原色 · 舞台红", "#c51433")}
 FINISHES = {model: {k: p.name for k, p in paints.items()} for model, paints in _PAINTS.items()}
 SWATCHES = {model: {k: p.color for k, p in paints.items()} for model, paints in _PAINTS.items()}
 
 # These are actual glTF material names, with shared edge meshes treated
 # separately from the tops. The integer selects a branch in SURFACE_FS.
 PAINTED = {
+    "synth": {"SE panel": 9},
+    "nord": {"Nord lacquer": 9, "Nord panel": 9},
     "lp": {"Bronze powder nitro": 1},
     "tele": {"Butterscotch ash": 2, "Swamp ash": 3},
     "prs": {"Dark cherry sunburst": 4},

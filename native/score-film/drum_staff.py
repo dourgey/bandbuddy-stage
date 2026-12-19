@@ -254,17 +254,19 @@ def _engrave_voice(staff, voice, positions, heads, split, down, pulse, squeeze):
         staff.number(middle, y, tuplet, 1.34)
 
 
-def draw_staff(image, part, idx, count, face):
+def draw_staff(image, part, idx, count, face, *, floating=False):
     """Draw one or two measures and return an absolute-time to normalized-X cursor."""
     bars = part.bars[idx : idx + count]
     w, h = image.size
     scale = 3 if w < 1300 else 2
     mask = Image.new("L", (w * scale, h * scale))
-    space = h * scale * 0.060
-    staff = _Staff(mask, face, space, h * scale * 0.552)
+    # A floating staff has no caption above it. Keep stems and tuplets in
+    # frame, and leave the same narrow track legend as on floating TAB.
+    space = h * scale * (0.073 if floating else 0.060)
+    staff = _Staff(mask, face, space, h * scale * (0.42 if floating else 0.552))
     width = w * scale / space
-    left = 0.066 * width
-    right = width - left
+    left = (0.10 if floating else 0.066) * width
+    right = (0.96 if floating else 0.934) * width
     # Reuse the GM positions and cymbal glyphs already attached by indexPerformance.
     heads = {n["midi"]: (n["step"], n["symbol"]) for n in part.notes}
     boundary = left

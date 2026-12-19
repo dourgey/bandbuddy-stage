@@ -1,6 +1,20 @@
-# 吉他、贝斯和鼓组模型
+# 吉他、贝斯、鼓组和合成器模型
 
 渲染器按需加载 [GLB 模型](../../site/guitar/models/)。所有文件均内嵌材质和贴图，运行渲染器无需安装 Blender。
+
+## 合成器
+
+[Nord Stage 3 Compact](https://www.nordkeyboards.com/legacy-products/nord-stage-3/) 使用 73 键、九根拉杆和两块屏幕。[KORG KRONOS 61 SE](https://www.korg.com/us/products/synthesizers/kronos2/) 使用 61 键、红色渐变面板、摇杆和彩屏。两种键床的尺寸与动画共用 `native/score-film/synth_keys.py`。控制面板与屏幕为自行绘制的外观示意。
+
+在本目录用安装了 NumPy 和 Pillow 的 Python 生成贴图，然后用 Blender 构建。下面的示例使用 Windows 的 Arial 和 Consolas 字体，并将打包贴图的 Blender 源文件保存到临时目录。
+
+```powershell
+$tmp = Join-Path $env:TEMP "BandBuddyKeys"
+python nord.py $tmp
+blender --background --factory-startup --python nord.py -- $tmp "$tmp/Nord-Stage-3-Compact.blend"
+python synth_panel.py $tmp
+blender --background --factory-startup --python synth.py -- $tmp "$tmp/KRONOS-61-SE.blend"
+```
 
 ## 新琴和鼓组
 

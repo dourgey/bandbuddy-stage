@@ -3,7 +3,7 @@ from math import ceil
 from random import SystemRandom
 
 import moderngl as gl
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 TEXT = "Powered by Bandbuddy Stage."
 
@@ -22,9 +22,12 @@ uniform float opacity;
 in vec2 uv;
 out vec4 color;
 void main() {
-    vec2 m = texture(ink, uv).rg;
-    float shadow = m.g * (1.0 - m.r);
-    color = opacity * vec4(m.r * vec3(1., .98, .94), m.r + shadow);
+    vec3 m = texture(ink, uv).rgb;
+    float alpha = m.r + m.b;
+    float shadow = m.g * (1.0 - alpha);
+    vec3 white = vec3(242., 244., 247.) / 255.;
+    vec3 gold = vec3(250., 193., 124.) / 255.;
+    color = opacity * vec4(m.r * white + m.b * gold, alpha + shadow);
 }
 """
 
@@ -47,6 +50,31 @@ def _image(face, size):
     return Image.merge("LA", (mask, shadow))
 
 
+def _brand(face, short_side):
+    """Rasterize the editor wordmark once at export resolution, with no background rectangle."""
+    scale = short_side / 864
+    size = round(178 * scale), round(31 * scale)
+    ss = 4
+    k = scale * ss
+
+    def run(text, em, x, y, tracking, weight):
+        mask = Image.new("L", (size[0] * ss, size[1] * ss))
+        draw = ImageDraw.Draw(mask)
+        font = ImageFont.truetype(face, round(em * k))
+        left, top, _, _ = font.getbbox(text)
+        stroke = max(1, round(weight * k))
+        pos = x * k - left
+        for char in text:
+            draw.text((round(pos), round(y * k) - top), char, 255, font=font, stroke_width=stroke)
+            pos += font.getlength(char) + tracking * k
+        return mask.resize(size, Image.Resampling.LANCZOS)
+
+    title = run("BandBuddy", 19, 6, 6, 0.44, 0.38)
+    badge = run("STAGE", 12, 124, 8, 2, 0.25)
+    shadow = ImageChops.lighter(title, badge).filter(ImageFilter.GaussianBlur(1.6 * scale))
+    return Image.merge("RGB", (title, shadow, badge))
+
+
 class VideoMark:
     def __init__(self, engine, concert):
         self.start = concert.start
@@ -56,30 +84,41 @@ class VideoMark:
         self.fade = min(round(0.38 * self.fps), self.span // 4)
         self.ctx = ctx = engine.ctx
         w, h = engine.size
+        brand = _brand(engine.strip.face, min(w, h))
         image = _image(engine.strip.face, max(14, round(min(w, h) * 0.022)))
+        margin = round(min(w, h) * 0.018)
         dx, dy = round(w * 0.034), round(h * 0.04)
-        left = w - dx - image.width if right else dx
+        left = w - dx - image.width if right else margin
+        if not right:
+            dy = margin + brand.height
         with ExitStack() as resources:
+            self.brand = ctx.texture(brand.size, 3, brand.tobytes(), alignment=1)
+            resources.callback(self.brand.release)
+            self.brand_rect = (margin / w, margin / h, brand.width / w, brand.height / h)
             self.tex = ctx.texture(image.size, 2, image.tobytes(), alignment=1)
             resources.callback(self.tex.release)
             self.prog = ctx.program(vertex_shader=VERT, fragment_shader=FRAG)
             resources.callback(self.prog.release)
-            self.prog["rect"].value = (left / w, dy / h, image.width / w, image.height / h)
+            self.rect = (left / w, dy / h, image.width / w, image.height / h)
             self.prog["ink"].value = 0
             self.vao = ctx.vertex_array(self.prog, [])
             resources.callback(self.vao.release)
             self.resources = resources.pop_all()
 
+    def _layer(self, texture, rect, opacity):
+        self.prog["rect"].value = rect
+        self.prog["opacity"].value = opacity
+        texture.use(0)
+        self.vao.render(mode=gl.TRIANGLE_STRIP, vertices=4)
+
     def draw(self, time):
-        frame = round((time - self.start) * self.fps) - self.first
-        if not 0 <= frame < self.span:
-            return
-        u = min(1.0, min(frame + 1, self.span - frame) / (self.fade + 1))
-        self.prog["opacity"].value = 0.80 * u * u * (3 - 2 * u)
-        self.tex.use(0)
         self.ctx.enable_only(gl.BLEND)
         self.ctx.blend_func = gl.ONE, gl.ONE_MINUS_SRC_ALPHA
-        self.vao.render(mode=gl.TRIANGLE_STRIP, vertices=4)
+        self._layer(self.brand, self.brand_rect, 0.96)
+        frame = round((time - self.start) * self.fps) - self.first
+        if 0 <= frame < self.span:
+            u = min(1.0, min(frame + 1, self.span - frame) / (self.fade + 1))
+            self._layer(self.tex, self.rect, 0.80 * u * u * (3 - 2 * u))
         self.ctx.disable(gl.BLEND)
 
     def release(self):

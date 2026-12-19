@@ -26,9 +26,17 @@ def build():
     p.add_argument("--licenses", required=True, type=Path)
     p.add_argument("--ffmpeg", required=True, type=Path)
     p.add_argument("--node", type=Path, default=shutil.which("node"))
+    p.add_argument("--misans", type=Path, help="Path to Xiaomi MiSans-Regular.otf")
     p.add_argument("--out", type=Path, default=root / "dist")
     p.add_argument("--bridge", type=Path, help="Directory with precompiled stage_nvenc.dll and its license")
     opt = p.parse_args()
+    from stage_fonts import MISANS
+
+    misans = opt.misans or MISANS
+    if not misans or not misans.is_file():
+        raise FileNotFoundError(
+            "Provide --misans MiSans-Regular.otf from https://hyperos.mi.com/font/zh/download"
+        )
     temp = opt.out.resolve() / "build"
     temp.mkdir(exist_ok=True, parents=True)
     bridge = opt.bridge or temp / "bridge"
@@ -65,6 +73,8 @@ def build():
             "glcontext.wgl",
             "--hidden-import",
             "_soundfile_data",
+            "--copy-metadata",
+            "resvg",
             "--exclude-module",
             "scipy",
             "--exclude-module",
@@ -93,6 +103,8 @@ def build():
     copy(bridge / "nvEncodeAPI-LICENSE.txt", licenses / "nvEncodeAPI-LICENSE.txt")
     copy(site / "assets" / "icon.png", data / "icon.png")
     copy(root / "import.mjs", data / "import.mjs")
+    copy(root / "engrave.mjs", data / "engrave.mjs")
+    copy(misans, data / "fonts" / "MiSans-Regular.otf")
     for f in (
         "demo.js",
         "music.js",
@@ -100,6 +112,8 @@ def build():
         "legacy-gtp.js",
         "vendor/alphaTab.js",
         "vendor/alphatab-LICENSE.txt",
+        "vendor/Bravura.otf",
+        "vendor/Bravura-OFL.txt",
     ):
         copy(module / f, data / "guitar" / f)
     (data / "guitar" / "package.json").write_text(json.dumps({"type": "module"}), "utf-8")
@@ -116,6 +130,7 @@ def build():
     for name in (
         "numpy",
         "pillow",
+        "resvg",
         "moderngl",
         "glcontext",
         "soundfile",
@@ -126,7 +141,8 @@ def build():
         dist = metadata.distribution(name)
         for path in dist.files or []:
             if path.name.upper().startswith(("LICENSE", "COPYING")):
-                copy(dist.locate_file(path), licenses / (name + "-" + path.name + ".txt"))
+                filename = path.name if path.name.lower().endswith(".txt") else path.name + ".txt"
+                copy(dist.locate_file(path), licenses / (name + "-" + filename))
     for f in ("LICENSE_PYTHON.txt", "LICENSE.txt", "LICENSE"):
         if (Path(sys.base_prefix) / f).is_file():
             copy(Path(sys.base_prefix) / f, licenses / "Python.txt")

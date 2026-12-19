@@ -272,6 +272,86 @@ def _amplify(bank, x, drive, role):
     return y
 
 
+def _synth_patch(program):
+    """Attack, decay, sustain, release (seconds) and harmonic levels above the fundamental."""
+    if 0 <= program <= 7:
+        return 0.004, 0.24, 0.20, 0.14, (0.31, 0.11, 0.055, 0.16, 0.025, 0.082)
+    if 88 <= program <= 95:
+        return 0.071, 0.41, 0.72, 0.32, (0.38, 0.18, 0.12, 0.091, 0.06, 0.04)
+    if 80 <= program <= 87:
+        levels = (
+            (0.06, 0.41, 0.03, 0.21, 0.02, 0.13)
+            if program == 80
+            else (0.47, 0.32, 0.23, 0.18, 0.15, 0.12, 0.09, 0.066)
+        )
+        return 0.005, 0.14, 0.62, 0.097, levels
+    # A bright, short pluck for arpeggios, including synth lines scored on
+    # substitute guitar staves. The pulse-like partials soften during decay.
+    return 0.0035, 0.094, 0.32, 0.082, (0.46, 0.24, 0.07, 0.19, 0.075, 0.045, 0.087, 0.048, 0.019, 0.038)
+
+
+def _synth_voice(note, attack, patch, begin, stop, bus):
+    rise, decay, sustain, release, levels = patch
+    gate = max(1, round(note["end"] * RATE) - attack)
+    offset = max(0, begin - attack)
+    count = min(gate + round(release * RATE), stop - attack) - offset
+    if count <= 0:
+        return
+    velocity = note.get("velocity")
+    if velocity is None:
+        velocity = 0.72 * 1.17 ** (note.get("dyn", 4) - 4)
+    velocity = min(1.0, max(0.0, velocity))
+    if velocity == 0:
+        return
+    hz = 440 * 2 ** ((note["midi"] - 69) / 12)
+    # Absolute voice age keeps both oscillators in phase across seeks and
+    # chunk boundaries. Wrap before converting to float32 for long ties.
+    t = np.arange(offset, offset + count, dtype=np.float64) / RATE
+    cycles = hz * (t + 0.000106 * (1 - np.exp(-71 * t)))
+    phase = (math.tau * np.remainder(cycles, 1)).astype(np.float32)
+    t = t.astype(np.float32)
+    held = gate / RATE
+    env = _curve(t, 0, min(rise, held * 0.6)) * (sustain + (1 - sustain) * np.exp(-t / decay))
+    env *= _curve(t, held + release, held)
+    env *= 0.169 * (velocity / 0.72) ** 0.8 * (1.12 if note.get("accent") else 1)
+
+    # Additive oscillators avoid discontinuities in a sampled saw/pulse.
+    # A velocity-sensitive filter envelope closes faster on the high partials.
+    sweep = (0.46 + 0.75 * velocity) * np.exp(-t / (decay * 0.85))
+    center = np.sin(phase)
+    for harmonic, level in enumerate(levels, 2):
+        if hz * harmonic > 18000:
+            break
+        weight = level / (1 + (hz * harmonic / 8400) ** 4)
+        body = 0.90 / harmonic
+        center += weight * (body + (1 - body) * sweep) * np.sin(phase * harmonic)
+
+    # The main oscillator is common to both channels. The quieter pair has
+    # independent tuning and free-running phase, so mono retains the attack.
+    i = attack + offset - begin
+    for ch, detune in enumerate((-0.0031, 0.0037)):
+        drift = math.tau * (hz * attack / RATE * detune % 1)
+        side = (math.tau * np.remainder(cycles * (1 + detune), 1) + drift).astype(np.float32)
+        bus[i : i + count, ch] += env * (center + 0.29 * np.sin(side))
+
+
+def _synth(track, events, begin, stop):
+    bus = np.zeros((stop - begin, 2), np.float32)
+    for attack, _, note, patch in events:
+        _synth_voice(note, attack, patch, begin, stop, bus)
+    measures = track.get("measures")
+    bpm = measures[0].get("bpm", 120) if measures else 120
+    beat = 60 / min(240, max(75, bpm))
+    # Dark, quiet taps sit behind the dry attacks. The stereo room is shared
+    # with the band in _master. Longest tap + room fits the seek history.
+    send = bus.mean(axis=1)
+    send = np.convolve(send, np.array([1, 2, 3, 4, 3, 2, 1], np.float32) / 16)[: len(send)]
+    for delay, level, pan in ((0.021, 0.070, 0.78), (beat / 2, 0.059, -0.83), (beat * 0.75, 0.086, 0.85)):
+        d = round(delay * RATE)
+        bus[d:] += level * _pan(send[:-d], pan)
+    return bus
+
+
 def _events(track):
     """Identify legato and hi-hat choke transitions across bar boundaries."""
     result = []
@@ -288,6 +368,9 @@ def _events(track):
             event = [attack, attack + RATE * 4, note, None]
             if note["midi"] == 46:
                 open_hat = event
+        elif track["kind"] == "synth":
+            patch = _synth_patch(note.get("program", track.get("program", 27)))
+            event = [attack, end + round(patch[3] * RATE), note, patch]
         else:
             string = note.get("string", 1)
             last = previous.get(string)
@@ -305,6 +388,9 @@ def _events(track):
 def _track(bank, track, role, events, begin, stop):
     gain = math.sqrt(max(0, min(1, track.get("volume", 1))))
     pos = max(-1, min(1, track.get("pan", 0)))
+    if role == "synth":
+        bus = _synth(track, events, begin, stop)
+        return gain * bus * np.sqrt(np.array([1 - pos, 1 + pos], np.float32))
     if role == "drums":
         bus = np.zeros((stop - begin, 2), np.float32)
         for attack, _, note, choke in events:
@@ -380,7 +466,7 @@ def render(tracks, start, end, bank, output, progress=None):
             notes = track["notes"]
             chord_tones = sum(a["start"] - b["start"] < 0.025 for a, b in zip(notes[1:], notes))
             role = "rhythm" if chord_tones > len(notes) * 0.39 else "lead"
-        if role not in ("bass", "drums", "lead", "rhythm"):
+        if role not in ("bass", "drums", "lead", "rhythm", "synth"):
             raise ValueError(f"Unsupported instrument {role!r}")
         parts.append((role, track, _events(track)))
 

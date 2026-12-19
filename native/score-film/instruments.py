@@ -18,6 +18,8 @@ import numpy as np
 from PIL import Image
 
 from finishes import PAINTED, burst_mask, paint_values
+from lighting import PRESETS
+from synth_keys import contact, key_motion
 from instrument_surface import (
     PULSE_FS,
     PULSE_VS,
@@ -37,12 +39,6 @@ SPEC = {
     "prs": (635, 254, 35, 52),
     "jem": (648, 400, 35, 54),
     "bass": (864, 241, 33, 57),
-}
-# Linear light colour of upper rim, lower kicker, luminous note
-LIGHTS = {
-    "amber": ((1.0, 0.44, 0.115), (0.29, 0.62, 1.0), (1.0, 0.56, 0.105)),
-    "blue": ((0.14, 0.69, 1.0), (0.36, 0.38, 1.0), (0.12, 0.96, 1.0)),
-    "rose": ((1.0, 0.12, 0.35), (1.0, 0.5, 0.24), (1.0, 0.28, 0.19)),
 }
 # TAMA contact points use the local axes of each individual drum or cymbal.
 CONTACT = {
@@ -215,6 +211,7 @@ class Instrument:
         self.ctx = ctx
         self.model = Path(model_path).stem
         self.kit = self.model == "tama"
+        self.keyboard = self.model in ("synth", "nord")
         self._resources = []
         self._poses = {}
         self._vibration = {}
@@ -237,7 +234,7 @@ class Instrument:
                 for i, name in enumerate(("key", "bounce")):
                     rug[name + "Map"].value = 2 + i
                     _write_mat(rug[name + "VP"], self._maps[i][0])
-            else:
+            elif not self.keyboard:
                 self._setup_strings()
         except Exception:
             self.release()
@@ -352,7 +349,7 @@ class Instrument:
             self._maps.append((vp, tex, self._keep(self.ctx.framebuffer(depth_attachment=tex))))
 
     def _depth_passes(self, matrices):
-        if self._maps_ready and not self.kit:
+        if self._maps_ready and not (self.kit or self.keyboard):
             return
         target, viewport = self.ctx.fbo, self.ctx.viewport
         try:
@@ -459,25 +456,31 @@ class Instrument:
         self._wires.write(lines)
         return self._poses, points
 
-    def draw(self, vp, eye, t, notes, style, markers, finish="original"):
+    def draw(self, vp, eye, t, notes, style, markers, finish="original", region=(0, 0, 1, 1)):
         ctx = self.ctx
         ctx.enable_only(gl.DEPTH_TEST)
         ctx.depth_func = "<="
         target = ctx.fbo
         target.depth_mask = True
-        poses, points = (self._drums if self.kit else self._guitar)(t, notes, markers)
+        if self.keyboard:
+            poses, points = self._keys(t, notes, markers)
+        else:
+            poses, points = (self._drums if self.kit else self._guitar)(t, notes, markers)
         matrices = [poses[p[0]] @ p[1] for p in self._parts]
         self._depth_passes(matrices)
         width, height = ctx.viewport[2:]
         slope = 2.0 / (height * np.linalg.norm(vp[1, :3]))
-        rim, kick, cue = LIGHTS[style]
+        rim, kick, cue = PRESETS[style].instrument
         prog = self._surface
         _write_mat(prog["vp"], vp)
         prog["eye"].value = tuple(eye)
         prog["pixelSlope"].value = slope
         prog["time"].value = t
-        prog["rim"].value = rim
-        prog["kick"].value = kick
+        prog["rimColor"].value = rim
+        prog["kickColor"].value = kick
+        prog["lightField"].value = (region[0], region[2] / width) if style == "duo" else (0, 0)
+        if style == "duo":
+            prog["screenRight"].value = tuple(vp[0, :3] / np.linalg.norm(vp[0, :3]))
         prog["cue"].value = cue
         paint = paint_values(self.model, finish)
         if paint:
@@ -515,6 +518,8 @@ class Instrument:
                 target.depth_mask = False
             _write_mat(prog["model"], mat)
             prog["tint"].value = tint
+            if self.keyboard:
+                prog["keyLight"].value = self._lamps.get(group, (0.0, 0.0))
             prog["finish"].value = surface
             prog["paintKind"].value = kind if paint else 0
             prog["membrane"].value = membrane
@@ -555,6 +560,24 @@ class Instrument:
             target.depth_mask = True
             ctx.disable(gl.BLEND)
         ctx.depth_func = "<"
+
+    def _keys(self, t, notes, markers):
+        poses = dict(self._poses)
+        self._lamps = {
+            "TouchView": (0.0, 0.98),
+            "Wave display": (0.0, 0.98),
+            "Status lamps": (0.0, 2.1),
+            "White diodes": (0.0, 1.12),
+        }
+        self.played = []
+        for pitch, (angle, strength) in key_motion(t, notes, self.model).items():
+            group = f"Key{pitch}"
+            poses[group] = poses[group] @ _tilt(angle)
+            if strength > 0:
+                self.played.append((contact(pitch, angle, self.model), pitch, False))
+                if markers:
+                    self._lamps[group] = (strength, 0.0)
+        return poses, []
 
     def _drums(self, t, notes, markers):
         poses = dict(self._poses)

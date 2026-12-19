@@ -5,10 +5,22 @@ import os
 
 import numpy as np
 
-from video_mark import VideoMark, placement
+from stage_fonts import FACE
+from video_mark import VideoMark, _brand, placement
 
 
 class PlacementTest(TestCase):
+    def test_brand_scales_with_short_side(self):
+        for height in (720, 1080, 2160):
+            image = _brand(FACE, height)
+            # Ignore sub-5% antialiasing fringes when measuring the visible bounds.
+            title, shadow, badge = image.point(lambda v: 255 if v > 12 else 0).split()
+            self.assertLess(title.getbbox()[2], badge.getbbox()[0])
+            self.assertLess(shadow.getbbox()[0], title.getbbox()[0])
+            self.assertGreater(title.getbbox()[1], 0)
+            self.assertLess(title.getbbox()[3], image.height)
+            self.assertAlmostEqual(image.width / height, 178 / 864, delta=0.001)
+
     def test_single_interior_interval(self):
         for count in (1, 2, 3, 10, 90, 600, 72000):
             for fps in (24, 30, 60):
@@ -38,14 +50,20 @@ class PlacementTest(TestCase):
                 engine.out.clear()
                 mark.draw(c.start + frame / 30)
                 buf = engine.out.read(components=4)
-                return np.frombuffer(buf, dtype=np.uint8).reshape(720, 1280, 4)[:, :, 0]
+                return np.frombuffer(buf, dtype=np.uint8).reshape(720, 1280, 4)[:, :, :3]
 
-            self.assertFalse(paint(59).any())
-            img = paint(90)
+            brand = paint(0)
+            self.assertGreater(brand[:40, :112, 2].max(), 220)
+            self.assertGreater(brand[:40, 112:165, 0].max(), 210)
+            self.assertLess(brand[:40, 112:165, 2].max(), 130)
+            self.assertFalse(brand[:, 165:].any() or brand[40:].any())
+            np.testing.assert_array_equal(brand, paint(59))
+            np.testing.assert_array_equal(brand, paint(299))
+            img = paint(90) - brand
             self.assertGreater(img.max(), 170)
             self.assertFalse(img[100:, :].any())
             self.assertFalse((img[:, :640] if right else img[:, 640:]).any())
-            self.assertLess(paint(61).max(), img.max())
-            self.assertFalse(paint(150).any())
-            np.testing.assert_array_equal(img, paint(90))
+            self.assertLess((paint(61) - brand).max(), img.max())
+            np.testing.assert_array_equal(brand, paint(150))
+            np.testing.assert_array_equal(img, paint(90) - brand)
         self.assertEqual(engine.ctx.error, "GL_NO_ERROR")

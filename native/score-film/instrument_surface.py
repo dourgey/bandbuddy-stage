@@ -55,7 +55,9 @@ SURFACE_FS = """
 uniform sampler2D colorTex, surfaceTex, wires;
 uniform sampler2DShadow keyMap, bounceMap;
 uniform mat4 keyVP, bounceVP;
-uniform vec3 eye, keyDir, rim, kick;
+uniform vec3 eye, keyDir, rimColor, kickColor, screenRight;
+uniform vec2 lightField;
+vec3 rim, kick;
 uniform vec4 tint;
 uniform vec4 finish; // metalness, roughness, clear coat, micro relief
 uniform int paintKind;
@@ -69,6 +71,7 @@ uniform vec2 vibration;
 uniform mat4 model;
 uniform vec4 pulses[10]; // xyz strike point, w decay
 uniform vec3 cue;
+uniform vec2 keyLight;
 in vec3 position, worldN;
 in vec2 texcoord;
 in float excitation;
@@ -237,6 +240,9 @@ void repaint(inout vec3 base, vec3 orm, inout float metal, inout float rough, in
         // Shell UVs run along the depth of each drum including the kick.
         grain = mix(1.,pow(base.b/.224,.74),paintParams.z);
         band = 1.-abs(2.*texcoord.y-1.);
+    } else if (paintKind == 9) {
+        coverage = smoothstep(.012,.17,base.r-base.g);
+        grain = .36+.92*base.r;
     }
     if (paintParams.x > .2) {
         // Flakes are anchored to the finish, fading below a pixel in wide shots.
@@ -291,13 +297,26 @@ void main() {
     }
 
     float nv=max(.001,dot(n,v));
+    // The two side banks stay fixed in stage space across all split-screen panels.
+    // Turn the specular colour with the surface normal, including on a vertical guitar.
+    rim = rimColor;
+    kick = kickColor;
+    vec3 sideLight = vec3(0.);
+    if (lightField.y > 0.) {
+        float u = lightField.x + gl_FragCoord.x * lightField.y;
+        float facing = dot(n,screenRight);
+        float balance = smoothstep(.22,.78,u + .20*facing);
+        sideLight = mix(rimColor,kickColor,balance);
+        rim = mix(rimColor,sideLight,.84);
+        kick = mix(kickColor,sideLight,.84);
+    }
     vec3 r=reflect(-v,n);
     vec3 f0=mix(vec3(.037),albedo,metal);
     vec3 diffuse=albedo*(1.-metal);
     float key=visibility(keyMap,keyVP,n,1.7);
     float bounce=visibility(bounceMap,bounceVP,n,2.65);
     float ao=mix(.57,1.,bounce)*mix(.75,1.,key);
-    if (!kit && !stringMesh) {
+    if (!kit && !stringMesh && wireCount>0) {
         vec3 shade=projectedShade(position);
         key*=shade.r;
         ao*=shade.g;
@@ -305,6 +324,10 @@ void main() {
     vec3 indirect = mix(vec3(.020,.024,.031),vec3(.117,.132,.166),.5+.5*n.z);
     vec3 hue = kit ? vec3(1.,.86,.69) : vec3(1.,.87,.72);
     vec3 outLight=diffuse*indirect*ao;
+    if (lightField.y > 0.) {
+        float grazing = sq(1.-nv);
+        outLight += sideLight*ao*(.15*diffuse + .31*grazing);
+    }
     float wash = (position.x + .47*position.y - (kit?0.:370.))/(kit?1090.:530.);
     float sweep = exp(-6.2*sq(wash-.62*sin(time*.54)));
     outLight += key*hue*(kit?1.78:1.82)*(.78+.39*sweep)*ggx(n,v,keyDir,f0,max(.28,rough),diffuse);
@@ -331,6 +354,13 @@ void main() {
         outLight += cue * excitation * .34;
     }
     vec3 marker = vec3(0.);
+    if (keyLight.x>0.) {
+        float falloff = .19+.81*smoothstep(6.,123.,-position.y);
+        float light = keyLight.x * falloff * (.48+.52*max(0.,n.z));
+        outLight = mix(outLight, cue*vec3(1.65,1.02,.81), light*.78);
+        outLight += cue*light*.60;
+    }
+    if (keyLight.y>0.) outLight += keyLight.y*albedo;
     float coverage = 0.;
     for(int i=0;i<markerCount;i++) {
         vec4 a=pulses[i];

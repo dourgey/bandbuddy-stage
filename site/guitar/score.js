@@ -20,8 +20,16 @@ function guitarStaff(track) {
       voice.beats.some(beat => beat.notes.some(note => note.isStringed)))))
 }
 
-function instrument(track) {
+export function isSynth(track) {
+  if (track.isPercussion) return false
+  if (/合成器|合成音色|鍵盤|键盘|電鋼琴|电钢琴|シンセ|\bsynth(?:esizer|esiser)?\b|\b(?:keys|keyboards?|pads?)\b/i.test(track.name)) return true
+  const program = track.playbackInfo.program
+  return !guitarStaff(track) && (program >= 80 && program <= 95 || program >= 4 && program <= 5)
+}
+
+function instrument(track, includeSynths = false) {
   if (track.isPercussion) return 'drums'
+  if (includeSynths && isSynth(track)) return 'synth'
   const program = track.playbackInfo.program
   if (program >= 32 && program <= 39 ||
       /\bbass\b|bajo|贝斯|貝斯|低音吉他|贝司|ベース/i.test(track.name) &&
@@ -38,7 +46,7 @@ function binaryEncoding(bytes) {
   return 'windows-1252'
 }
 
-export function parseScore(bytes) {
+export function parseScore(bytes, { includeSynths = false } = {}) {
   const header = new TextDecoder().decode(bytes.subarray(0, 31))
   const legacy = /FICHIER GUITARE? PRO v(1(?:\.0[0-4]?)?|2\.2[01])(?![.\d])/i.exec(header)
   const binary = /FICHIER GUITAR PRO v[345]\./i.test(header)
@@ -61,8 +69,10 @@ export function parseScore(bytes) {
     const staff = guitarStaff(track)
     if (staff) tracks.push({ name: track.name.trim() || `吉他 ${track.index + 1}`, staff })
   }
-  if (!tracks.length && !score.tracks.some(instrument)) throw new Error('没有找到可以展示的吉他、贝斯或鼓组轨道。')
-  return { title: score.title, artist: score.artist, tracks, score }
+  if (!tracks.length && !score.tracks.some(t => instrument(t, includeSynths))) {
+    throw new Error(includeSynths ? '没有找到可展示的吉他、贝斯、鼓组或合成器轨道。' : '没有找到可以展示的吉他、贝斯或鼓组轨道。')
+  }
+  return { title: score.title, artist: score.artist, tracks, score, includeSynths }
 }
 
 // Count all generated events across the song without retaining a MIDI file.
@@ -162,6 +172,13 @@ function collectBeats(staff, { lookup, seconds, division }) {
     const to = occurrence.end
     const chords = []
     const drumBeats = staff.track.isPercussion ? [] : undefined
+    const engraving = { staff: staff.index, beats: [] }
+    // Empty bars and similes show a single symbol in the written bar.
+    // Borrowed notes belong to the playback only, not to its rendered bounds.
+    if (bar.isEmpty || source !== bar) {
+      const symbol = bar.voices[0]?.beats[0]
+      if (symbol) engraving.beats.push({ id: symbol.id, start: seconds(from), end: seconds(to) })
+    }
     for (const voice of source.voices) {
       if (voice.isEmpty) continue
       for (const beat of voice.beats) {
@@ -169,6 +186,10 @@ function collectBeats(staff, { lookup, seconds, division }) {
         const start = from + (range?.startTick ?? beat.playbackStart)
         const end = Math.min(to, from + (range?.endTick ?? beat.playbackStart + beat.playbackDuration))
         if (end <= start) continue
+        // Map before merging ties or dropping rests. Grace notes can start before the bar.
+        if (source === bar && !bar.isEmpty) {
+          engraving.beats.push({ id: beat.id, start: seconds(start), end: seconds(end) })
+        }
         if (beat.chord?.name) chords.push({ start: seconds(start), name: beat.chord.name })
         // Keep written values separate from the length of the sounding sample.
         // Repeats share the notation but have their own playback times.
@@ -182,8 +203,10 @@ function collectBeats(staff, { lookup, seconds, division }) {
       }
     }
     chords.sort((a, b) => a.start - b.start)
+    engraving.beats.sort((a, b) => a.start - b.start)
     bars.push({
       number: master.index + 1,
+      engraving,
       drumBeats,
       start: bars.length ? seconds(from) : 0,
       end: seconds(to),
@@ -295,7 +318,7 @@ function backingTrack({ track, notes, programs }, seconds) {
   return { ...mixer(track), name: track.name.trim() || `音轨 ${track.index + 1}`, notes }
 }
 
-export function buildSong({ title, tracks, score }) {
+export function buildSong({ title, tracks, score, includeSynths = false }) {
   const guitars = new Set(tracks.map(t => t.staff.track.index))
   const parts = new Map()
   for (const track of score.tracks) {
@@ -309,7 +332,7 @@ export function buildSong({ title, tracks, score }) {
   for (const part of parts.values()) {
     if (!part.notes.length) continue
     const sound = backingTrack(part, timing.seconds)
-    const kind = instrument(part.track)
+    const kind = instrument(part.track, includeSynths)
     // Keep GM playback intact. Bass positions come from the written part,
     // whereas drums use the playback notes (including rolls and repetitions).
     if (kind) {
@@ -321,6 +344,6 @@ export function buildSong({ title, tracks, score }) {
     }
     backing.push(sound)
   }
-  if (!playable.length && !backing.some(part => part.visual)) throw new Error('吉他、贝斯和鼓组轨道均没有可播放的音符。')
+  if (!playable.length && !backing.some(part => part.visual)) throw new Error('支持的乐器轨道中没有可播放的音符。')
   return { title, tracks: playable, backing }
 }

@@ -10,6 +10,7 @@ from camera import SPECS
 from instruments import SPEC
 
 from fingering import LETTERS, key_notes
+from synth_keys import RANGES, contact, key_pitch
 
 GLYPHS = tuple(letter + acc for letter in LETTERS for acc in ("", "#", "b")) + ("×",)
 
@@ -114,9 +115,24 @@ class ScaleOverlay:
     @staticmethod
     def _project(vp, size, model, part, index, t, played):
         w, h = size
-        shape = part.fingerings.visible(index, SPECS[model][1], t)
-        key = shape.key
-        rows = positions(model, part.data["tuning"], shape)
+        if model in RANGES:
+            low, high = RANGES[model]
+            key = part.fingerings.keys[index]
+            root, names = key_notes(key)
+            pitches = sorted(key_pitch(n["midi"], model) for n in part.fingerings.sections[index])
+            centre = pitches[len(pitches) // 2] if pitches else 60
+            rows = np.asarray(
+                [
+                    (*contact(p, model=model), 22, GLYPHS.index(names[p % 12]), int(p % 12 == root), 0.67)
+                    for p in range(max(low, centre - 6), min(high, centre + 6) + 1)
+                    if p % 12 in names
+                ],
+                dtype="f4",
+            )
+        else:
+            shape = part.fingerings.visible(index, SPECS[model][1], t)
+            key = shape.key
+            rows = positions(model, part.data["tuning"], shape)
         if played:
             # Reuse the actual string motion so slides and bends track the sounding pitch.
             _, names = key_notes(key)
@@ -124,10 +140,18 @@ class ScaleOverlay:
                 "C Db D Eb E F Gb G Ab A Bb B" if "b" in key else "C C# D D# E F F# G G# A A# B"
             ).split()
             active = []
-            for pos, midi, dead in played:
+            for pos, midi, dead in played[:22]:
                 pc = floor(midi + 0.5) % 12
                 name = "×" if dead else names.get(pc, other[pc])
-                active.append((*pos, 11.5 if model == "bass" else 9.5, GLYPHS.index(name), 2, 1.0))
+                active.append(
+                    (
+                        *pos,
+                        {"bass": 11.5, "synth": 24, "nord": 24}.get(model, 9.5),
+                        GLYPHS.index(name),
+                        2,
+                        1.0,
+                    )
+                )
             rows = np.vstack((rows, np.array(active, dtype="f4")))
         # Project the distance to the next string at each fret, including foreshortening.
         clip = rows[:, :3] @ vp[:, :3].T + vp[:, 3]
@@ -159,7 +183,10 @@ class ScaleOverlay:
             return
         h = size[1]
         self.prog["screen"].value = size
-        self.prog["cutoff"].value = h - strip_height * 0.79 if strip_height else h + 12
+        # gl_FragCoord includes the viewport origin even for a lower split-screen row.
+        self.prog["cutoff"].value = (
+            self.ctx.viewport[1] + h + (-strip_height * 0.79 if strip_height else 12)
+        )
         self.labels.use(0)
         self.ctx.enable_only(gl.BLEND)
         self.ctx.blend_func = gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA
